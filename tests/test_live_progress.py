@@ -22,12 +22,19 @@ from colabcola.lifecycle_kernel import safe_client_class, execute
 from colabcola.lifecycle_io import LifecycleError
 
 
-def drain():
+def output_channel():
+    # Exercise the exact helper emitted into the notebook, not a test-only
+    # drain or a replacement with different streaming behavior.
     tree = ast.parse(_EXECUTION_SOURCE)
+    body = []
+    for node in tree.body:
+        if (isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "stdout_path" for t in node.targets)):
+            break
+        body.append(node)
     ns = {}
-    exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef)
-        and n.name in ('_colabcola_emit', '_colabcola_drain')], type_ignores=[]), '<runtime>', 'exec'), ns)
-    return ns['_colabcola_drain']
+    exec(compile(ast.Module(body=body, type_ignores=[]), '<runtime>', 'exec'), ns)
+    return ns['_ColabcolaOutputChannel']
 
 
 class StreamingTests(unittest.TestCase):
@@ -40,15 +47,14 @@ class StreamingTests(unittest.TestCase):
             (root/'evaluate.py').write_text('print("evaluation finished")\n')
             env = dict(os.environ, PYTHONUNBUFFERED='1')
             p = subprocess.Popen([sys.executable, str(root/'launcher.py')], cwd=root, env=env,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            threads=[]; files=[]
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+            channels=[]
             stream=io.StringIO(); reporter=Progress(root,stream)
             state={'logs':{'local_directory':str(root),'commit':{'attempt':1,'members':{'runtime/stdout.log':{},'runtime/stderr.log':{}}}}}
             try:
                 for name, pipe in [('stdout',p.stdout),('stderr',p.stderr)]:
-                    f=(root/f'runtime/{name}.log').open('wb');files.append(f)
-                    t=threading.Thread(target=drain(),args=(pipe,io.StringIO(),f,True),daemon=True)
-                    t.start();threads.append(t)
+                    channel=output_channel()(name,pipe,io.StringIO(),root/f'runtime/{name}.log',True)
+                    channel.start();channels.append(channel)
                 deadline=time.monotonic()+8
                 while time.monotonic()<deadline:
                     reporter(state)
@@ -61,9 +67,11 @@ class StreamingTests(unittest.TestCase):
                 (root/'continue').touch()
                 try:p.wait(timeout=8)
                 except subprocess.TimeoutExpired:p.kill();p.wait()
-                for t in threads:t.join(timeout=3)
-                for f in files:f.close()
-                p.stdout.close();p.stderr.close()
+                for channel in channels:
+                    channel.reader.join(timeout=3);channel.forwarder.join(timeout=3)
+                    self.assertTrue(channel.complete(), channel.facts())
+                    self.assertEqual(channel.facts()['reader'],'completed')
+                    self.assertEqual(channel.facts()['display'],'completed')
             self.assertEqual(p.returncode,0)
             self.assertIn(b'evaluation finished',(root/'runtime/stdout.log').read_bytes())
             reporter(state); reporter(state)
@@ -73,12 +81,21 @@ class StreamingTests(unittest.TestCase):
     def test_split_utf8_and_final_tail_exact_capture(self):
         class Pipe:
             def __init__(self):self.blocks=iter([b'\xe2',b'\x82\xac\rstep',b'\nlast\xe2',b''])
-            def read1(self,n):return next(self.blocks)
-        for capture in (True,False):
-            display=io.StringIO();dest=io.BytesIO()
-            drain()(Pipe(),display,dest,capture)
-            self.assertEqual(display.getvalue(),'\u20ac\rstep\nlast\ufffd')
-            self.assertEqual(dest.getvalue(),b'\xe2\x82\xac\rstep\nlast\xe2' if capture else b'')
+            def read(self,n):return next(self.blocks)
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+        with tempfile.TemporaryDirectory() as tmp:
+            for capture in (True,False):
+                with self.subTest(capture=capture):
+                    display=io.StringIO();dest=Path(tmp)/'captured.log'
+                    channel=output_channel()('stdout',Pipe(),display,dest,capture)
+                    channel.start()
+                    channel.reader.join(timeout=3);channel.forwarder.join(timeout=3)
+                    self.assertTrue(channel.complete(), channel.facts())
+                    self.assertEqual(channel.facts()['reader'],'completed')
+                    self.assertEqual(channel.facts()['display'],'completed')
+                    self.assertEqual(display.getvalue(),'\u20ac\rstep\nlast\ufffd')
+                    self.assertEqual(dest.read_bytes(),b'\xe2\x82\xac\rstep\nlast\xe2' if capture else b'')
 
     def test_snapshot_dedup_attempt_reset_redaction_bounds_and_final_tail(self):
         with tempfile.TemporaryDirectory() as tmp:
