@@ -197,7 +197,10 @@ class ExecutionWatchdog:
             if reason and self.process.poll() is None:
                 self.reason = reason
                 facts = {'reason': reason, 'at': time.time()}
-                atomic(self.root / 'watchdog.json', facts)
+                try:
+                    atomic(self.root / 'watchdog.json', facts)
+                except Exception:
+                    pass  # Journal failure must not prevent termination.
                 try:
                     _signal_execution_session(self.process, bool(self.config.get("finalization_reserve_seconds")))
                 except Exception as exc:
@@ -775,6 +778,7 @@ def run(config_path):
                     if evidence:
                         evidence.published(root, "final")
                         status["authorization"] = dict(evidence.value)
+                    status.pop("persistence_error", None)
                     status.update(state="completed" if result["terminal_state"] == "success" else "failed",
                                   final_commit={k: final[k] for k in ("id", "sha256", "bytes")})
                     atomic(root / "status.json", status)
