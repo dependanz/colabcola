@@ -149,6 +149,8 @@ def _execute(args, workspace, record, fresh):
         ConsoleUI().say("Package: Packaging recipe into " + str(workspace))
         result = _package(Path(record["recipe"]),job,args.non_interactive)
         atomic(workspace/"packaging.json",result)
+        for warning in result.get("warnings", []):
+            ConsoleUI().say("Warning: " + warning)
         record.update(phase="ready",job_id=result["job_id"])
         atomic(workspace/"workflow.json",record)
     else:
