@@ -826,13 +826,10 @@ def run(config_path):
             _stop_execution_child(process, managed_session)
         finally:
             try:
-                pass
+                for signum, handler in previous_handlers.items():
+                    signal.signal(signum, handler)
             finally:
-                try:
-                    for signum, handler in previous_handlers.items():
-                        signal.signal(signum, handler)
-                finally:
-                    lock.close()
+                lock.close()
 
 
 if __name__ == "__main__":
