@@ -42,7 +42,7 @@ class NamedEnvironmentNotebookTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.prepared = []
 
-    def artifact(self, *, launcher=None, first_failure=False):
+    def artifact(self, *, launcher=None, first_failure=False, declare_outputs=False):
         source = self.root / "launch.py"
         source.write_text(launcher if launcher is not None else Path(runtime.__file__).with_name("step_launcher.py").read_text(), encoding="utf-8")
         helper = self.root / "environment_runtime.py"
@@ -73,6 +73,8 @@ p.write_text(json.dumps(values))
         commands = self.root / "commands.json"
         mapping = notebook_job(source, target="_colabcola/launch.py")
         mapping["entrypoint"]["argv"] = []
+        if declare_outputs:
+            mapping["outputs"] = [{"pattern": "outputs/**", "required": True, "maximum_bytes": 4096}]
         mapping["environments"] = {"prepare": {"python": "3.10"}, "evaluate": {"python": "3.12"}}
         mapping["steps"] = [
             {"name": "prepare", "environment": "prepare", "command": ["python", "first.py"], "cwd": "."},
@@ -161,6 +163,21 @@ p.write_text(json.dumps(values))
         self.assertEqual(result["steps"][0]["exit_code"], 7)
         self.assertNotEqual(result["steps"][1]["state"], "success")
         self.assertEqual(json.loads((namespace["COLABCOLA_JOB_ROOT"] / "outputs/order.json").read_text()), ["prepare"])
+
+    def test_failed_named_step_records_excluded_output_without_losing_step_evidence(self):
+        result, namespace, result_root, error = self.execute(
+            self.artifact(first_failure=True, declare_outputs=True))
+        self.assertIsNotNone(error)
+        self.assertEqual(result["terminal_state"], "job_failed")
+        self.assertEqual(result["failure"]["step"], "prepare")
+        self.assertEqual(result["failed_step"], "prepare")
+        self.assertEqual(result["outputs"], [])
+        inventory = result["discarded_outputs"]
+        output = namespace["COLABCOLA_JOB_ROOT"] / "outputs/order.json"
+        self.assertEqual(inventory["state"], "complete")
+        self.assertEqual(inventory["file_count"], 1)
+        self.assertEqual(inventory["bytes"], output.stat().st_size)
+        self.assertEqual(inventory["files"][0]["path"], "outputs/order.json")
 
     @unittest.skipUnless(os.name == "posix", "owned process-group teardown requires POSIX")
     def test_failed_step_descendant_cannot_keep_launcher_output_pipe_open(self):
