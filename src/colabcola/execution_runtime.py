@@ -154,13 +154,16 @@ def _colabcola_kill_workload(process, facts, deadline):
 def _colabcola_run_workload(command, *, cwd, environment, deadline, timeout_seconds,
                            stdout_path, stderr_path, stdout_display, stderr_display,
                            capture_stdout, capture_stderr, checkpoint_thread=None,
-                           checkpoint_stop=None, checkpoint_errors=None):
+                           checkpoint_stop=None, checkpoint_errors=None,
+                           managed=False, deadline_reason="workload_timeout", journal=None):
     facts = {"timeout_seconds": timeout_seconds, "timeout_fired": False,
              "reason": None, "kill_requested": False, "leader_reaped": False,
              "checkpoint": "not_configured" if checkpoint_thread is None else "pending"}
     checkpoint_errors = checkpoint_errors if checkpoint_errors is not None else []
+    group = ({"process_group": 0} if managed and os.name == "posix"
+             else {"start_new_session": os.name != "nt"})
     process = subprocess.Popen(command, cwd=cwd, env=environment, shell=False,
-        start_new_session=(os.name != "nt"), stdin=subprocess.DEVNULL,
+        **group, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
     channels = [
         _ColabcolaOutputChannel("stdout", process.stdout, stdout_display, stdout_path, capture_stdout),
@@ -169,11 +172,19 @@ def _colabcola_run_workload(command, *, cwd, environment, deadline, timeout_seco
     started = time.monotonic()
     error = None
     exited_at = None
+    def notify(phase):
+        if journal:
+            try:
+                journal(phase, dict(facts))
+            except Exception as exc:
+                facts["journal_error"] = type(exc).__name__
+
     def fail(reason, exc):
         nonlocal error
         if error is None:
             facts["reason"] = reason
             error = exc
+            notify("failure_observed")
 
     try:
         for channel in channels:
@@ -200,8 +211,8 @@ def _colabcola_run_workload(command, *, cwd, environment, deadline, timeout_seco
                     fail("output_drain_timeout", RuntimeError("workload exited with unfinished output drains"))
                     break
             if now >= deadline:
-                facts["timeout_fired"] = True
-                fail("workload_timeout", TimeoutError("job exceeded timeout_seconds=" + str(timeout_seconds)))
+                facts["timeout_fired"] = deadline_reason == "workload_timeout"
+                fail(deadline_reason, TimeoutError("execution deadline reached: " + deadline_reason))
                 break
             time.sleep(min(0.05, max(0.0, deadline - now)))
     except BaseException as exc:
@@ -249,4 +260,6 @@ def _colabcola_run_workload(command, *, cwd, environment, deadline, timeout_seco
             else:
                 facts["checkpoint"] = "completed" if checkpoint_thread.ident is not None else "not_started"
         facts["elapsed_seconds"] = max(0.0, time.monotonic() - started)
+        if error is not None:
+            notify("teardown_complete")
     return process.poll(), error, facts
