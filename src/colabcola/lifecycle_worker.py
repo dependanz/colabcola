@@ -128,6 +128,13 @@ def _signal_execution_session(process, managed=False):
         raise LifecycleError("same-session cleanup requires Linux pidfds")
     handles = {}
     try:
+        # Stop the verified leader first, then inspect its session.
+        fd = os.pidfd_open(process.pid)
+        if _session_member(process.pid) != leader:
+            os.close(fd)
+            raise LifecycleError("execution session leader identity changed")
+        handles[process.pid] = fd
+        signal.pidfd_send_signal(fd, signal.SIGSTOP)
         # Freeze the executor and then its known descendants. Repeat the scan
         # to catch children created before the stop. This is not a sandbox
         # for workloads that deliberately create detached sessions.
@@ -170,7 +177,10 @@ def _signal_execution_session(process, managed=False):
             finally:
                 os.close(fd)
         if process.poll() is None and _session_member(process.pid) == leader:
-            os.killpg(process.pid, signal.SIGKILL)
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 class ExecutionWatchdog:
@@ -624,6 +634,8 @@ def run(config_path):
     atomic(root / "started.json", {"pid": os.getpid(), "at": time.time()})
     evidence = AuthorizationEvidence() if config.get("authorization_policy") == "renewable-v1" else None
     store = DriveStore(config["parent"], config["run_id"], token_reader(root, evidence))
+    if "finalization_reserve_seconds" in config:
+        store.deadline = config["deadline"]
     status = {"state": "preparing", "attempt": config["attempt"], "checkpoint_step": 0}
     atomic(root / "status.json", status)
     process = None
@@ -700,6 +712,10 @@ def run(config_path):
                 if record is not None and record != status.get("workload_execution"):
                     status["workload_execution"] = record
                     atomic(root / "status.json", status)
+            if managed_session and time.time() >= config["deadline"]:
+                status.update(state="persistence_failed", reason="wall_budget_exhausted")
+                atomic(root / "status.json", status)
+                return
             try:
                 artifact_snapshot = completed.publish(store) if job_root.exists() else None
                 if artifact_snapshot:
@@ -732,8 +748,6 @@ def run(config_path):
                             evidence.published(root, "logs")
                         last_log_hash = log_hash
                     last_logs = time.time()
-                failures = 0
-                status.pop("persistence_error", None)
                 if finished:
                     members = {name: safe_file(result_root, name)
                                for name in ("result.json", "artifacts.zip")}
@@ -765,6 +779,8 @@ def run(config_path):
                                   final_commit={k: final[k] for k in ("id", "sha256", "bytes")})
                     atomic(root / "status.json", status)
                     return
+                failures = 0
+                status.pop("persistence_error", None)
             except Exception as exc:
                 failures += 1
                 # Deliberately avoid serializing exception messages containing credentials/URLs.
@@ -783,9 +799,15 @@ def run(config_path):
     except BaseException as exc:
         # Includes KeyboardInterrupt and SystemExit, not just Exception.
         # Stop the owned session before publishing a failed status or re-raising.
-        _stop_execution_child(process, managed_session)
+        cleanup_error = None
+        try:
+            _stop_execution_child(process, managed_session)
+        except Exception as stop_error:
+            cleanup_error = type(stop_error).__name__
         failure_status = {**status, "state": "failed",
                           "reason": type(exc).__name__}
+        if cleanup_error:
+            failure_status["execution_cleanup_error"] = cleanup_error
         if received_signal is not None:
             failure_status["termination_signal"] = received_signal
         try:
@@ -798,12 +820,13 @@ def run(config_path):
             raise
     finally:
         try:
+            if watchdog:
+                watchdog.stop()
             # Also cover normal return paths and failures during status writing.
             _stop_execution_child(process, managed_session)
         finally:
             try:
-                if watchdog:
-                    watchdog.stop()
+                pass
             finally:
                 try:
                     for signum, handler in previous_handlers.items():
