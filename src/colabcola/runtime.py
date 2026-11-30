@@ -952,9 +952,12 @@ if _COLABCOLA_TERMINAL_STATE is None:
             )
 
         deadline = time.monotonic() + COLABCOLA_MANIFEST["run"]["timeout_seconds"]
+        deadline_reason = "workload_timeout"
         lifecycle_deadline = globals().get("COLABCOLA_LIFECYCLE_DEADLINE")
         if lifecycle_deadline is not None:
-            deadline = min(deadline, time.monotonic() + max(0, lifecycle_deadline - time.time() - 2))
+            cap = time.monotonic() + lifecycle_deadline - time.time() - globals().get("COLABCOLA_FINALIZE_RESERVE", 2)
+            if cap < deadline:
+                deadline, deadline_reason = cap, "workload_finalization_reserve"
         _COLABCOLA_PROCESS_EXIT_CODE, execution_error, _COLABCOLA_EXECUTION_FACTS = _colabcola_run_workload(
             command, cwd=cwd, environment=environment, deadline=deadline,
             timeout_seconds=COLABCOLA_MANIFEST["run"]["timeout_seconds"],
@@ -963,7 +966,8 @@ if _COLABCOLA_TERMINAL_STATE is None:
             capture_stdout=COLABCOLA_MANIFEST["run"]["capture_stdout"],
             capture_stderr=COLABCOLA_MANIFEST["run"]["capture_stderr"],
             checkpoint_thread=checkpoint_thread, checkpoint_stop=checkpoint_stop,
-            checkpoint_errors=checkpoint_errors,
+            checkpoint_errors=checkpoint_errors, managed=bool(globals().get("COLABCOLA_MANAGED_SESSION")),
+            deadline_reason=deadline_reason, journal=globals().get("COLABCOLA_EXECUTION_JOURNAL"),
         )
         if _COLABCOLA_EXECUTION_FACTS["checkpoint"] == "incomplete":
             # Do not publish mutable checkpoint facts.
@@ -1516,7 +1520,7 @@ if _COLABCOLA_TERMINAL_STATE is None:
         if lifecycle_deadline is not None:
             # The lifecycle limit is an absolute epoch time. Preserve time for
             # output packaging, upload and owned-runtime cleanup.
-            _COLABCOLA_NAMED_SHARED_DEADLINE = float(lifecycle_deadline) - 30.0
+            _COLABCOLA_NAMED_SHARED_DEADLINE = float(lifecycle_deadline) - globals().get("COLABCOLA_FINALIZE_RESERVE", 30.0)
             environment_deadline = _COLABCOLA_NAMED_SHARED_DEADLINE
         else:
             # Standalone notebooks also bound setup; workload execution gets a
@@ -1582,12 +1586,12 @@ if _COLABCOLA_TERMINAL_STATE is None:
 
 _NAMED_EXECUTION_PREPARE = r'''
         workload_deadline = time.time() + COLABCOLA_MANIFEST["run"]["timeout_seconds"]
-        if _COLABCOLA_NAMED_SHARED_DEADLINE is not None:
-            workload_deadline = min(workload_deadline, _COLABCOLA_NAMED_SHARED_DEADLINE)
-        if time.time() >= workload_deadline:
-            raise TimeoutError("no workload time remains before finalization reserve")
+        deadline_reason = "workload_timeout"
+        if _COLABCOLA_NAMED_SHARED_DEADLINE is not None and _COLABCOLA_NAMED_SHARED_DEADLINE < workload_deadline:
+            workload_deadline, deadline_reason = _COLABCOLA_NAMED_SHARED_DEADLINE, "workload_finalization_reserve"
         named_config = json.loads(_COLABCOLA_NAMED_CONFIG_PATH.read_text(encoding="utf-8"))
         named_config["deadline"] = workload_deadline
+        named_config["deadline_reason"] = deadline_reason
         config_temporary = _COLABCOLA_NAMED_CONFIG_PATH.with_suffix(".json.tmp")
         config_temporary.write_text(json.dumps(named_config, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(config_temporary, _COLABCOLA_NAMED_CONFIG_PATH)
@@ -1619,6 +1623,16 @@ if _COLABCOLA_PROCESS_EXIT_CODE is not None:
                     or record.get("state") not in {"pending", "running", "success", "failed", "not_run"}):
                 raise RuntimeError("ordered-step evidence disagrees with the frozen recipe")
         _COLABCOLA_STEP_FACTS = step_document
+        if (_COLABCOLA_EXECUTION_FACTS and _COLABCOLA_EXECUTION_FACTS["reason"] is None
+                and step_document.get("state") == "failed" and step_document.get("deadline_exceeded") is True
+                and time.time() >= workload_deadline):
+            _COLABCOLA_EXECUTION_FACTS.update(reason=deadline_reason, timeout_fired=deadline_reason == "workload_timeout")
+            journal = globals().get("COLABCOLA_EXECUTION_JOURNAL")
+            if journal:
+                try:
+                    journal("teardown_complete", _COLABCOLA_EXECUTION_FACTS)
+                except Exception as exc:
+                    _COLABCOLA_EXECUTION_FACTS["journal_error"] = type(exc).__name__
         if _COLABCOLA_STEP_FACTS.get("failed_step") is None and _COLABCOLA_TERMINAL_STATE is not None:
             _COLABCOLA_STEP_FACTS["failed_step"] = next(
                 (record["name"] for record in records if record["state"] in {"running", "failed"}), None)
@@ -1645,13 +1659,16 @@ def _named_execution_source() -> str:
         1,
     )
     legacy_deadline = '''        deadline = time.monotonic() + COLABCOLA_MANIFEST["run"]["timeout_seconds"]
+        deadline_reason = "workload_timeout"
         lifecycle_deadline = globals().get("COLABCOLA_LIFECYCLE_DEADLINE")
         if lifecycle_deadline is not None:
-            deadline = min(deadline, time.monotonic() + max(0, lifecycle_deadline - time.time() - 2))'''
+            cap = time.monotonic() + lifecycle_deadline - time.time() - globals().get("COLABCOLA_FINALIZE_RESERVE", 2)
+            if cap < deadline:
+                deadline, deadline_reason = cap, "workload_finalization_reserve"'''
     if source.count(legacy_deadline) != 1:
         raise RuntimeError("named execution deadline source mismatch")
     source = source.replace(legacy_deadline,
-        "        deadline = time.monotonic() + max(0.0, workload_deadline - time.time())", 1)
+        "        deadline = time.monotonic() + workload_deadline - time.time()", 1)
     source = source.replace("if _COLABCOLA_DRIVE_AUTH_CONTEXT is not None:\n",
         _NAMED_EXECUTION_EVIDENCE + "if _COLABCOLA_DRIVE_AUTH_CONTEXT is not None:\n", 1)
     source = source.replace('    if _COLABCOLA_DURABLE_CHECKPOINT_FACTS is not None:\n',
