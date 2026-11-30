@@ -131,7 +131,8 @@ class _ColabcolaOutputChannel:
         return {"reader": "failed" if self.reader_error else
                           "completed" if self.reader_done.is_set() and self.eof else "incomplete",
                 "display": "failed" if self.display_error else
-                           "completed" if self.display_done.is_set() and self.queue.empty() else "incomplete",
+                           "completed" if self.display_done.is_set() and self.reader_done.is_set()
+                           and self.eof and self.queue.empty() and not self.stop.is_set() else "incomplete",
                 "reader_error": self.reader_error, "display_error": self.display_error,
                 "eof": self.eof, "bytes_read": self.bytes_read,
                 "bytes_captured": self.bytes_captured}
@@ -247,6 +248,9 @@ def _colabcola_run_workload(command, *, cwd, environment, deadline, timeout_seco
         for channel in channels:
             if not channel.complete():
                 channel.stop.set()
+                if channel.reader.ident is None:
+                    # No reader ever took ownership (for example, thread start failed).
+                    channel.pipe.close()
                 fail("output_drain_timeout", RuntimeError(channel.name + " output drain did not finish"))
             fault = channel.fault(time.monotonic())
             if fault:
@@ -263,6 +267,6 @@ def _colabcola_run_workload(command, *, cwd, environment, deadline, timeout_seco
                 fail("checkpoint_publication_failed", RuntimeError(
                     "durable checkpoint publication failed: " + type(checkpoint_errors[0]).__name__))
             else:
-                facts["checkpoint"] = "completed"
+                facts["checkpoint"] = "completed" if checkpoint_thread.ident is not None else "not_started"
         facts["elapsed_seconds"] = max(0.0, time.monotonic() - started)
     return process.poll(), error, facts
