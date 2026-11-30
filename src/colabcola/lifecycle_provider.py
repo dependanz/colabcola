@@ -350,7 +350,8 @@ class GoogleProvider:
             self._upload(session, remote.lstrip("/") + "/" + name, body)
         configuration = {key: plan[key] for key in
                          ("run_id", "job_id", "parent", "checkpoint_pattern", "log_patterns", "files")}
-        for key in ("artifact_groups", "artifact_output_rules", "hardware_policy", "gpu"):
+        for key in ("artifact_groups", "artifact_output_rules", "hardware_policy", "gpu",
+                    "finalization_reserve_seconds", "workload_timeout_seconds"):
             if key in plan:
                 configuration[key] = plan[key]
         if plan.get("input_transport") == "drive_chunks":
