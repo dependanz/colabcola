@@ -1,7 +1,7 @@
 name = "issue45-live-telemetry"
 project = "."
 include = ["workload.py"]
-commands = [["python", "-u", "workload.py"]]
+commands = [["python", "workload.py"]]
 inputs = []
 
 [environment]
