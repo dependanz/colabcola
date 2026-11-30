@@ -347,8 +347,8 @@ identity is unknown, even if filename and size agree. The result explains
 hash omissions with `hash_status`. No additional files are uploaded.
 
 Inventory discovery is limited to 16,384 directory entries, 1,024 reported
-files, 128 patterns, 32 directory levels, 1,024 UTF-8 bytes per reported path
-or pattern, and a two-second controller-side wait. Bounds, unsafe entries,
+files, 128 patterns, 32 directory levels, 1,024 UTF-8 bytes per reported path,
+1,024 characters per pattern, and a two-second controller-side wait. Bounds, unsafe entries,
 filesystem errors, or observed changes can make the inventory partial or
 unavailable. Managed discovery is skipped when less than ten seconds of the
 shared lifecycle budget remain. A stuck filesystem operation is abandoned
