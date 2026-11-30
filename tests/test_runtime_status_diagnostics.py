@@ -129,6 +129,40 @@ class RuntimeStatusTests(unittest.TestCase):
         self.assertEqual(engine.state["reason"], "runtime_status_unavailable")
         self.assertEqual(engine.state["runtime_diagnostics"]["signal"], "control_plane_unknown")
 
+    def test_control_plane_outage_cannot_consume_new_owned_proxy_grace(self):
+        engine = self.monitored()
+        self.provider.lookup_error = True
+        engine.advance()
+        self.now += 2 * RUNTIME_STATUS_GRACE_SECONDS
+        self.provider.lookup_error = False
+        self.proxy_failure()
+        engine.advance()
+        self.assertEqual(engine.state["phase"], "monitoring")
+        self.assertEqual(engine.state["attempts"][0]["runtime_status"]["bounded_since"], self.now)
+        self.assertEqual(self.provider.releases, [])
+        self.now += RUNTIME_STATUS_GRACE_SECONDS - 1
+        engine.advance()
+        self.assertEqual(engine.state["phase"], "monitoring")
+        self.now += 1
+        engine.advance()
+        self.assertEqual(engine.state["reason"], "runtime_unresponsive")
+
+    def test_cli_exposes_last_verified_memory_and_diagnostic_reason(self):
+        engine = self.monitored()
+        output = io.StringIO()
+        engine.observer = Progress(self.root, output)
+        self.publish_telemetry(engine, telemetry(at=999, available=4))
+        engine.advance()
+        self.proxy_failure()
+        self.now += 1
+        engine.advance()
+        self.now += RUNTIME_STATUS_GRACE_SECONDS
+        engine.advance()
+        self.assertIn("Owned runtime status unavailable", output.getvalue())
+        self.assertIn("Last verified host RAM available:", output.getvalue())
+        self.assertIn("suggests memory exhaustion", output.getvalue())
+        self.assertIn("cause not confirmed", output.getvalue())
+
     def test_single_proxy_failure_at_lease_margin_does_not_claim_unresponsiveness(self):
         engine = self.monitored(expires=1120)
         self.proxy_failure()
