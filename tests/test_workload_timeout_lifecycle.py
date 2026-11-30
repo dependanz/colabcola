@@ -210,17 +210,18 @@ class ManagedNotebookDeadlineTests(unittest.TestCase):
                       "log_patterns": [], "poll_seconds": 0.01}
             path = root / "worker.json"
             atomic(path, config)
-            process = mock.Mock()
+            process = mock.Mock(pid=123)
             process.poll.return_value = 0
             with (mock.patch.object(worker, "DriveStore"),
                   mock.patch.object(worker, "acquire_inputs"),
                   mock.patch.object(worker, "verified_inputs"),
                   mock.patch.object(worker.subprocess, "Popen", return_value=process),
-                  mock.patch.object(worker, "ExecutionWatchdog"),
+                  mock.patch.object(worker, "ExecutionWatchdog") as watchdog,
                   mock.patch.object(worker, "checkpoint_members", return_value=[]),
                   mock.patch.object(worker, "log_members", return_value={}),
                   mock.patch.object(worker, "safe_file", side_effect=OSError("missing bundle")) as missing,
                   mock.patch.object(worker.time, "sleep") as sleep):
+                watchdog.return_value.reason = None
                 # If a regression tries a fourth retry, fail the test immediately.
                 sleep.side_effect = [None, None, AssertionError("unbounded final retries")]
                 worker.run(path)
