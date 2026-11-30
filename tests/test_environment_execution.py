@@ -20,15 +20,18 @@ from colabcola import runtime
 from test_notebook import notebook_job
 
 
+# Issue #46: intentionally updated after replacing the shared execution
+# supervisor and initializing its additive result evidence in preflight.
+# Keep exact fingerprints for every transport/isolation/input combination.
 _LEGACY_SOURCE_HASHES = {
-    (False, False, False): "1da86ffe2aa4991041266643d2b0a32bf264097d1fe94dc03729e579888c4c11",
-    (False, False, True): "722747539cb6965e75f14b6a1b040d7ae07e4e155dfc086d41878a939d169722",
-    (False, True, False): "cbba62352cfa3af0c4ea53f6c46266abe7d3e5dc01f88c360a0b5b0ca07e9a35",
-    (False, True, True): "f30b6f3737476bb4525f37bf3d24467d1349c9ebe0e27961f6302379e144bea3",
-    (True, False, False): "a7223a1e50abe1caaea50d8d3a810cb28cbcfaa2b52dc86e1fbfd9bd82aba5f0",
-    (True, False, True): "6b064a66185e8d65327914beafc435203aa30ac1eaf040215c5e5e27835bbcea",
-    (True, True, False): "17d95f7f8f86c1446f1ac5b389a66ab2bf40bbc1d6970e1f3aa0d9d6a629c3b2",
-    (True, True, True): "bc7482f2cc984d2feb0003567e6d5b20b7eb7a4c198b87de28b988befd0536c1",
+    (False, False, False): "77516bb3da8bcbca1918c03c74f901f3e1aea69d3ac181d630a73a0b2310e9b6",
+    (False, False, True): "c45e1753758e2342ec7e24980ffa7c593f43d89cfbd21536313f17336ab922ad",
+    (False, True, False): "755904635d61b00a95e98347bc0d01629e95982afb07320c660653c092ce5202",
+    (False, True, True): "288243d3bf9ad41d4ba9b1da2b12195a86fd96d36a756bc43b4ec64c5020f31c",
+    (True, False, False): "eafe774428512c7ffd9629dade1fe23d4368000cf3158b2062f17d48aa7f892d",
+    (True, False, True): "9c94c65e54bb7ff9d33debe85837ac089af45ecb1e4b1bf65195bd402b35cc15",
+    (True, True, False): "8219769164d465bcb7db5fb7f5371f7882e307e058e19f0a94f47334aa664348",
+    (True, True, True): "01caf8f1c601e043349b92a114464c08ea797f6675739e6506d7c1b243f818fd",
 }
 
 
