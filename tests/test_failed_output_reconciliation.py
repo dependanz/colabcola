@@ -248,6 +248,22 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(summary["output_recovery"]["by_status"]["recovered"]["files"], 1)
         self.assertEqual(self.provider.releases, ["vm-1"])
 
+    def test_terminal_receipt_cannot_replace_verified_head_with_non_cumulative_copy(self):
+        engine = self.monitored()
+        original = self.completed({"outputs/a.bin": b"a", "outputs/b.bin": b"b"}, step=2, local=True)
+        contradictory = self.completed({"outputs/a.bin": b"changed"}, step=3)
+        engine.save(artifacts=original)
+        self.final(inventory(observed("outputs/a.bin", b"a"), observed("outputs/b.bin", b"b")),
+                   receipt=reference(contradictory))
+        engine.advance()
+        state = self.reopen()
+        self.assertEqual(state["artifacts"]["sha256"], original["sha256"])
+        self.assertEqual(state["completed_output_reconciliation"]["state"], "pending")
+        self.assertEqual(state["phase"], "failed")
+        self.assertEqual(state["reason"], "job_failed")
+        summary, _ = self.report(state, engine.plan)
+        self.assertEqual(summary["output_recovery"]["by_status"]["recovered"]["files"], 2)
+
     def test_explicit_null_terminal_receipt_confirms_no_completed_copy(self):
         engine = self.monitored()
         self.final(inventory(observed("outputs/a.bin", b"abc")), receipt=None)
