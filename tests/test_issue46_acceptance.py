@@ -382,6 +382,12 @@ class Issue46Acceptance(unittest.TestCase):
                 self.assertIn(b"stage one complete", (final / "runtime/stdout.log").read_bytes())
                 self.assertLess(names.index("final_artifacts_verified"), names.index("owned_runtime_released"))
                 self.assertLess(events[names.index("final_artifacts_verified")]["time"], state["deadline"])
+        if state.get("final"):
+            final_root = Path(state["final"]["local_directory"])
+            attempt_evidence = json.loads((final_root / "attempt.json").read_text())
+            self.assertEqual(attempt_evidence["completed_artifacts_commit"],
+                             {k: intermediate[k] for k in ("id", "sha256", "bytes")})
+            self.assertEqual(state["completed_output_reconciliation"]["state"], "verified")
         print("\nM3 " + scenario + ": " + json.dumps({
             "reason": state["reason"], "cli_exit": exit_code,
             "final_artifacts_status": summary["final_artifacts_status"],
