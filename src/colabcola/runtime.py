@@ -966,8 +966,7 @@ if _COLABCOLA_TERMINAL_STATE is None:
             checkpoint_errors=checkpoint_errors,
         )
         if _COLABCOLA_EXECUTION_FACTS["checkpoint"] == "incomplete":
-            # The abandoned worker still owns the original mutable facts.
-            # Do not serialize them as if publication had finished.
+            # Do not publish mutable checkpoint facts.
             _COLABCOLA_DURABLE_CHECKPOINT_FACTS = {"configured": True, "state": "incomplete"}
         if execution_error is not None:
             raise execution_error
@@ -982,8 +981,7 @@ if _COLABCOLA_TERMINAL_STATE is None:
 
 if _COLABCOLA_DRIVE_AUTH_CONTEXT is not None:
     context = _COLABCOLA_DRIVE_AUTH_CONTEXT
-    # A checkpoint refresh may hold this lock across network I/O. Do not
-    # reintroduce an unbounded wait after abandoning the checkpoint thread.
+    # Checkpoint refresh can hold this lock.
     if context["lock"].acquire(timeout=0.2):
         try:
             for sensitive_key in ("access_token", "client_id", "client_secret", "refresh_token"):
@@ -1012,10 +1010,7 @@ if _COLABCOLA_TERMINAL_STATE is None:
             for candidate in matches:
                 if candidate.is_dir():
                     continue
-                # Some Windows glob implementations yield the nonexistent
-                # static directory prefix for a trailing '**' (outputs/**).
-                # Ignore that placeholder only, not vanished output files or
-                # dangling symlinks; those must still fail validation.
+                # Windows glob may return a nonexistent '**' directory prefix.
                 if (pattern.endswith("/**")
                         and candidate == COLABCOLA_JOB_ROOT / pathlib.PurePosixPath(pattern).parent
                         and not os.path.lexists(candidate)):
@@ -1056,8 +1051,7 @@ if _COLABCOLA_TERMINAL_STATE is None:
 def _colabcola_file_evidence(path, captured):
     facts = (_COLABCOLA_EXECUTION_FACTS or {}).get(path.stem, {})
     incomplete = bool(captured and facts and facts.get("reader") != "completed")
-    # An abandoned capture can still have an in-flight filesystem write.
-    # Hash only the known captured prefix and explicitly mark incompleteness.
+    # Hash only the confirmed prefix of an incomplete capture.
     limit = min(path.stat().st_size, facts.get("bytes_captured", 0)) if incomplete else path.stat().st_size
     hasher = hashlib.sha256()
     remaining = limit
