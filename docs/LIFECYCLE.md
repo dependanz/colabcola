@@ -360,9 +360,49 @@ Failed jobs still declare `outputs: []` in the final archive; the inventory
 does not authorize incomplete output recovery. If ordinary output packaging
 fails after validation, the runtime attempts to regenerate a diagnostic-only
 ZIP with the failure and inventory. A filesystem failure can still prevent
-any ZIP from being created. Managed reconciliation and CLI reporting are the
-next stage of issue #44; until then, inspect the inventory and completed
-commits separately.
+any ZIP from being created. The managed CLI revalidates the inventory schema, path normalization, totals,
+hash evidence, and (for newly prepared jobs) frozen declared output patterns.
+It rehashes the local result metadata against the recovered final commit;
+an absent or invalid inventory yields unknown counts, never an asserted zero.
+
+The JSON summary adds `output_recovery` on non-successful runs. Its
+`inventory_state`, `observed`, `by_status` and per-path `files` distinguish:
+
+- `recovered`: a verified current-attempt completed-output copy has the
+  same path, byte count and content SHA-256 as the observed file.
+- `not_recovered`: the terminal completed-output head is confirmed (or
+  completed groups were not configured), and the observed version has no
+  matching copy in that head. A different protected version is identified.
+- `version_uncertain`: a matching path and size were preserved, but the
+  runtime did not obtain a content digest.
+- `unknown`: the terminal completed-output head is unconfirmed, so absence
+  or a different version in the available snapshot is not conclusive.
+
+Counts refer to the current attempt's completed-output copies, not all
+possible copies in logs, checkpoints, earlier attempts, or external storage.
+Partial inventories report observed paths only; unavailable inventories use
+null totals. The console shows category counts and a bounded preview of
+non-recovered or uncertain paths; JSON retains all validated observations.
+
+New workers bind the exact cumulative completed-output commit (or explicit
+null) into the verified final snapshot's `attempt.json`. The supervisor
+persists reconciliation intent before owned cleanup. After release it
+recovers a missing exact commit independently of Drive catalogue visibility.
+Previously recovered cumulative files cannot be replaced by a stale or
+noncumulative head. Read-only terminal recovery uses a 30-second Drive
+request window; transfers or credential/local I/O can still take longer.
+Verified chunks remain cached for retry. Failure to recover that head does
+not erase the final result or change the terminal outcome. Repeating the
+same workspace retries pending reconciliation without allocating another
+runtime. Older workers without the terminal receipt can recover catalogue
+entries when a final is first discovered, but a catalogue miss does not
+establish absence; already-viewable historical final bundles do not
+automatically acquire new receipt evidence.
+
+The packager emits an advisory warning for multiple explicit commands or
+named steps without `[[outputs.completed]]`; it does not change the recipe,
+job identity, or recovery policy. It cannot infer the internal stages of
+a single script. See [the recipe guide](RECIPES.md).
 
 ## Completed outputs before job completion (development 0.1.0.dev10)
 
