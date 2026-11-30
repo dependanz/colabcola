@@ -15,11 +15,14 @@ import uuid
 import zipfile
 
 from .lifecycle_auth import authorization_health
-from .lifecycle_io import (DriveStore, LifecycleError, AllocationRejected, atomic, digest, encoded,
+from .lifecycle_memory import read_host_memory, memory_alert
+from .lifecycle_io import (DriveStore, LifecycleError, DriveAccessUnavailable, RuntimeStatusUnavailable,
+                           AllocationRejected, atomic, digest, encoded,
                            publish, read_regular, recover, relative, snapshots, publish_files, verified_inputs, INPUT_BYTES, ARTIFACT_BYTES, RESULT_METADATA_BYTES)
 
 MAX_SECONDS = 86400
 FINAL_RECONCILIATION_GRACE_SECONDS = 30.0
+RUNTIME_STATUS_GRACE_SECONDS = 120.0
 
 TERMINAL = {"completed", "failed", "cancelled", "budget_exhausted"}
 
@@ -73,7 +76,7 @@ def get_token(command):
             raise ValueError()
         return token
     except Exception:
-        raise LifecycleError("Drive authorization unavailable; initialize the host credential store") from None
+        raise DriveAccessUnavailable("Drive authorization unavailable; initialize the host credential store") from None
 
 
 def verify_final(root, job_id):
@@ -131,6 +134,10 @@ def recover_progress(engine, attempt, *, force_catalog=False, terminal=False):
     """Recover current-attempt progress by exact ref or a fresh, scoped catalogue."""
     import fnmatch
     worker = engine.state.get("worker", {})
+    # After loss of status access, an old worker receipt must not mask newer
+    # Drive commits. Keep catalogue mode until a valid status catches up.
+    catalogue_pending = bool(attempt.get("progress_catalog_pending"))
+    force_catalog = force_catalog or catalogue_pending
     for kind, field in (("logs", "logs"), ("artifacts", "artifacts")):
         reference = worker.get(kind + "_commit") if worker.get("attempt") == attempt["number"] else None
         if kind == "artifacts" and not (engine.plan.get("artifact_groups") or reference or engine.state.get(field)):
@@ -140,7 +147,14 @@ def recover_progress(engine, attempt, *, force_catalog=False, terminal=False):
             candidates = [v for v in snapshots(engine.store, engine.plan, kind)
                           if v["commit"]["attempt"] == attempt["number"]]
             if reference and reference.get("id") not in {v["id"] for v in candidates} and reference.get("id") != previous.get("id"):
-                candidates.append(reported_snapshot(engine.store, engine.plan, attempt, reference, kind))
+                # In catalogue mode the cached receipt is not authoritative.
+                # An old, unlisted or deleted receipt must not mask a newer
+                # catalogue commit or rewind an already verified current head.
+                # If nothing has been recovered yet, retain the exact-ref
+                # fallback for a commit whose listing has not caught up.
+                if (not catalogue_pending or
+                        (not candidates and previous.get("commit", {}).get("attempt") != attempt["number"])):
+                    candidates.append(reported_snapshot(engine.store, engine.plan, attempt, reference, kind))
         elif previous.get("id") and all(previous.get(k) == reference.get(k) for k in ("id", "sha256", "bytes")):
             candidates = []
         else:
@@ -149,6 +163,17 @@ def recover_progress(engine, attempt, *, force_catalog=False, terminal=False):
             continue
         latest = candidates[-1]
         if previous.get("sha256") == latest["sha256"]:
+            continue
+        previous_commit = previous.get("commit", {})
+        comparable = catalogue_pending and previous_commit.get("attempt") == attempt["number"]
+        if comparable and latest["commit"]["step"] < previous_commit["step"]:
+            continue
+        # Catalogue entries can temporarily disappear. At the same step,
+        # a later log sample can still establish progress by its timestamp;
+        # a same-step completed-output snapshot cannot advance the group count.
+        ambiguous_order = (comparable and latest["commit"]["step"] == previous_commit["step"]
+                           and previous.get("id") not in {v["id"] for v in candidates})
+        if ambiguous_order and kind == "artifacts":
             continue
         if kind == "artifacts":
             members = latest["commit"].get("members", {})
@@ -164,7 +189,22 @@ def recover_progress(engine, attempt, *, force_catalog=False, terminal=False):
         event = ("late_" if terminal else "") + ("logs_verified" if kind == "logs" else "completed_artifacts_verified")
         if not terminal and engine.state["phase"] not in TERMINAL and "missing_since" in attempt:
             attempt["last_progress_recovered_at"] = engine.clock()
-        engine.save(event, **{field: {**latest, "local_directory": str(root)}})
+        extra_event = None
+        if kind == "logs":
+            sample = read_host_memory(latest, root, attempt["number"], engine.clock(),
+                                      engine.plan.get("poll_seconds", 5), attempt.get("host_memory"))
+            if ambiguous_order and sample is None:
+                continue  # No verified newer telemetry to order these equal-step logs.
+            if sample is not None and not terminal and engine.state["phase"] not in TERMINAL:
+                attempt["host_memory"] = sample
+                alert, extra_event = memory_alert(sample, engine.state.get("host_memory_alert"))
+                if alert is None:
+                    engine.state.pop("host_memory_alert", None)
+                else:
+                    engine.state["host_memory_alert"] = alert
+        # Persist the recovered snapshot, telemetry and warning transition together.
+        engine.save(event, extra_event=extra_event,
+                    **{field: {**latest, "local_directory": str(root)}})
 
 
 def recover_terminal_published(engine):
@@ -207,14 +247,19 @@ class Supervisor:
         self.provider, self.store, self.token, self.clock = provider, store, token, clock
         self.observer = observer
 
-    def save(self, event=None, *, event_details=None, **fields):
+    def save(self, event=None, *, event_details=None, extra_event=None, **fields):
         self.state.update(fields)
-        if event:
+        events = [(event, event_details)]
+        if extra_event is not None:
+            events.append(extra_event)
+        for name, details in events:
+            if not name:
+                continue
             row = {"sequence": len(self.state["events"]) + 1,
-                   "time": self.clock(), "event": event,
+                   "time": self.clock(), "event": name,
                    "phase": self.state["phase"]}
-            if event_details:
-                row.update(event_details)
+            if details:
+                row.update(details)
             self.state["events"].append(row)
         atomic(self.directory / "state.json", self.state)
         # Journal is the authority; regenerating this projection repairs a crash between writes.
@@ -242,29 +287,187 @@ class Supervisor:
                 else:
                     attempt["released"] = True
             if endpoint and not attempt.get("released"):
-                self.provider.release(endpoint)
+                release = self.provider.release(endpoint)
+                if self.state.get("reason") in ("runtime_unresponsive", "runtime_status_unavailable"):
+                    # A monitoring failure is not proof of absence. Do not mark
+                    # release complete without an exact allocation reconciliation.
+                    if self.provider.reconcile(attempt["allocation_id"], self.plan["gpu"]) is not None:
+                        raise LifecycleError("owned runtime absence is not confirmed after status failure")
+                    if isinstance(release, dict):
+                        attempt["release_evidence"] = release
                 attempt["released"] = True
                 self.save("owned_runtime_released")
         self.save("run_finished", phase=self.state["outcome"])
+
+    def _authorization_due(self):
+        return (self.plan.get("authorization_policy") == "renewable-v1"
+                and self.state.get("drive_authorization", {}).get("expires_at", float("inf")) <= self.clock() + 120)
+
+    def _runtime_status_failure(self, attempt, signal, *, error=None):
+        """Record a bounded inability to observe the owned runtime, not VM death.
+
+        Control-plane uncertainty alone remains subject to the existing wall
+        and lease bounds. Repeated owned-status-path failures get a shorter
+        monitoring bound; no replacement is initiated on this evidence.
+        """
+        now = self.clock()
+        bounded = {"runtime_proxy_unavailable", "runtime_access_unavailable",
+                   "kernel_channel_unavailable", "assignment_listing_inconsistent",
+                   "assignment_unavailable", "assignment_absent"}
+        if signal not in bounded | {"control_plane_unknown", "status_evidence_invalid",
+                                    "worker_heartbeat_stale_with_delivery_failure"}:
+            signal = "status_evidence_invalid"
+        previous = attempt.get("runtime_status", {})
+        new_episode = not previous
+        changed = previous.get("signal") != signal
+        episode = {"attempt": attempt["number"],
+                   "first_seen_at": previous.get("first_seen_at", now),
+                   "last_seen_at": now,
+                   "observations": previous.get("observations", 0) + 1,
+                   "signal": signal,
+                   "signal_since": now if changed else previous["signal_since"],
+                   "signal_observations": 1 if changed else previous["signal_observations"] + 1,
+                   "grace_seconds": RUNTIME_STATUS_GRACE_SECONDS}
+        # A preceding control-plane or invalid-evidence outage cannot spend
+        # the grace for a newly observed owned-status-path failure.
+        if signal in bounded:
+            prior_bounded = previous.get("signal") in bounded
+            episode["bounded_since"] = previous.get("bounded_since", now) if prior_bounded else now
+            episode["bounded_observations"] = previous.get("bounded_observations", 0) + 1 if prior_bounded else 1
+        if error is not None:
+            from .lifecycle_kernel import sanitized_exception_class
+            error_type = sanitized_exception_class(type(error).__name__)
+            if error_type:
+                episode["error_type"] = error_type
+        attempt["runtime_status"] = episode
+        attempt["progress_catalog_pending"] = True
+        self.save("runtime_status_unavailable_observed" if new_episode or changed else None,
+                  event_details=dict(episode), connectivity="unknown",
+                  attention="owned runtime status unavailable (" + signal + ")")
+        bounded_failure = (signal in bounded and episode["bounded_observations"] >= 2
+                           and now - episode["bounded_since"] >= RUNTIME_STATUS_GRACE_SECONDS)
+        # The first failed status request may have followed a fresh publication.
+        # Reconcile at that boundary and once more before stopping; intermediate
+        # ticks already use the durable catalogue mode in recover_progress().
+        if (new_episode or bounded_failure or self._authorization_due()) and not self.state.get("drive_recovery_error"):
+            try:
+                recover_progress(self, attempt, force_catalog=True)
+            except Exception as exc:
+                self.save("drive_recovery_failed", drive_recovery_error=type(exc).__name__)
+        if not bounded_failure and not self._authorization_due():
+            return
+
+        # Publication can race the last status request. Honor a verified final
+        # if accessible; never promote an unverified reference to success.
+        recovery_error = self.state.get("drive_recovery_error")
+        if not recovery_error:
+            try:
+                if self._finish_visible_final(attempt):
+                    return
+            except Exception as exc:
+                if self.state["phase"] != "monitoring":
+                    raise
+                recovery_error = type(exc).__name__
+        now = self.clock()
+        sample = attempt.get("host_memory")
+        # A new, recent verified telemetry sample proves worker progress even
+        # when the runtime proxy cannot be reached. It is not proof of proxy health.
+        recent_progress = bool(sample and sample["observed_at"] > episode["first_seen_at"]
+                               and -5 <= now - sample["observed_at"] <= RUNTIME_STATUS_GRACE_SECONDS)
+        repeated_proxy_failure = (signal == "runtime_proxy_unavailable"
+                                  and episode["signal_observations"] >= 2
+                                  and now - episode["signal_since"] >= RUNTIME_STATUS_GRACE_SECONDS)
+        reason = ("runtime_unresponsive" if repeated_proxy_failure and not recent_progress
+                  else "runtime_status_unavailable")
+        diagnostics = {**episode, "elapsed_seconds": max(0, now - episode["first_seen_at"]),
+                       "stop_trigger": "authorization_margin" if self._authorization_due() else "status_grace",
+                       "suspected_cause": "unknown",
+                       "recent_verified_worker_progress": recent_progress,
+                       "termination_cause": "unknown"}
+        if sample:
+            diagnostics["last_host_memory"] = {**sample,
+                "age_seconds": max(0, now - sample["observed_at"])}
+            if (reason == "runtime_unresponsive" and
+                    -5 <= episode["first_seen_at"] - sample["observed_at"] <= RUNTIME_STATUS_GRACE_SECONDS
+                    and "critical" in sample["conditions"].values()):
+                diagnostics["suspected_cause"] = "host_memory_exhaustion"
+        worker = self.state.get("worker", {})
+        heartbeat = worker.get("heartbeat_at")
+        if (worker.get("attempt") == attempt["number"] and type(heartbeat) in (int, float)
+                and math.isfinite(heartbeat) and 0 < heartbeat <= now):
+            diagnostics["last_worker_heartbeat"] = heartbeat
+        auth = self.state.get("drive_authorization", {})
+        if auth.get("attempt") in (None, attempt["number"]):
+            diagnostics["drive_authorization_state"] = auth.get("state")
+            delivery = auth.get("delivery", {})
+            if isinstance(delivery, dict):
+                diagnostics["authorization_delivery_stage"] = delivery.get("stage")
+                diagnostics["authorization_delivery_state"] = delivery.get("state")
+        if recovery_error:
+            diagnostics["drive_recovery_error"] = recovery_error
+        # Persist the terminal reason and cleanup intent in one journal write.
+        self.state.pop("pending_final", None)
+        self.save("runtime_status_monitoring_exhausted", event_details=diagnostics,
+                  extra_event=("cleanup_requested", None), phase="cleanup",
+                  outcome="failed", reason=reason, runtime_diagnostics=diagnostics,
+                  last_failure={"cause": reason, "attempt": attempt["number"], "termination_cause": "unknown"})
+        self.cleanup()
+
+    def _runtime_status_restored(self, attempt):
+        episode = attempt.pop("runtime_status", None)
+        if episode:
+            attempt["last_runtime_status_episode"] = episode
+            self.save("runtime_status_restored", event_details={"attempt": attempt["number"],
+                      "elapsed_seconds": max(0, self.clock() - episode["first_seen_at"])})
+
+    def _recover_monitoring_progress(self, attempt):
+        if self._finish_visible_final(attempt):
+            return True
+        checkpoints = snapshots(self.store, self.plan, "checkpoint")
+        if checkpoints:
+            checkpoint = checkpoints[-1]
+            if self.state.get("checkpoint", {}).get("sha256") != checkpoint["sha256"]:
+                recover(self.store, checkpoint, self.directory / "checkpoints" / checkpoint["sha256"])
+                self.save("checkpoint_verified", checkpoint=checkpoint)
+        recover_progress(self, attempt)
+        return False
 
     def runtime_absent(self, attempt, *, booting=False):
         now = self.clock()
         attempt.setdefault("missing_since", now)
         attempt["missing_observations"] = attempt.get("missing_observations", 0) + 1
         self.save("bootstrap_runtime_absent" if booting else "runtime_absence_observed")
-        endpoint = self.provider.reconcile(attempt["allocation_id"], self.plan["gpu"])
+        try:
+            endpoint = self.provider.reconcile(attempt["allocation_id"], self.plan["gpu"])
+        except Exception as exc:
+            if booting:
+                raise
+            self._runtime_status_failure(attempt, "control_plane_unknown", error=exc)
+            return
         if endpoint is not None:
             if endpoint != attempt["endpoint"]:
                 raise LifecycleError("allocation lookup returned an unexpected endpoint;no replacement allowed")
             # A present direct assignment can coexist with a stale list and worker
             # ref. Keep recovering Drive progress even while status access is lost.
-            recover_progress(self, attempt, force_catalog=True)
+            try:
+                recover_progress(self, attempt, force_catalog=True)
+            except DriveAccessUnavailable as exc:
+                if booting:
+                    raise
+                self.save(drive_recovery_error=type(exc).__name__)
             attempt.pop("missing_since", None)
             attempt["missing_observations"] = 0
             self.save("assignment_listing_inconsistent")
+            if not booting:
+                self._runtime_status_failure(attempt, "assignment_listing_inconsistent")
             return
         before = tuple(self.state.get(k, {}).get("sha256") for k in ("logs", "artifacts"))
-        recover_progress(self, attempt, force_catalog=True)
+        try:
+            recover_progress(self, attempt, force_catalog=True)
+        except DriveAccessUnavailable as exc:
+            if booting:
+                raise
+            self.save(drive_recovery_error=type(exc).__name__)
         after = tuple(self.state.get(k, {}).get("sha256") for k in ("logs", "artifacts"))
         if after != before:
             attempt["last_progress_recovered_at"] = now
@@ -276,6 +479,8 @@ class Supervisor:
             self.save("runtime_loss_grace", loss_diagnostics={"attempt": attempt["number"],
                 "missing_since": attempt["missing_since"], "direct_assignment_absent": True,
                 "grace_seconds": grace, "last_worker_heartbeat": self.state.get("worker", {}).get("heartbeat_at")})
+            if not booting:
+                self._runtime_status_failure(attempt, "assignment_absent")
             return
         # Never mark released solely from two list misses. Exact-owned release must
         # succeed (or return an authenticated404),then direct lookup must agree.
@@ -287,9 +492,12 @@ class Supervisor:
             attempt["release_evidence"] = release
         if self.state.get("fault_pending"):
             self.save("proof_fault_confirmed", fault_injected=True, fault_pending=False)
-        self.save("runtime_loss_confirmed", phase="recovering", last_failure={
-            "cause": "runtime_lost", "attempt": attempt["number"], "confirmed_at": self.clock(),
-            "missing_since": attempt["missing_since"], "termination_cause": "unknown"})
+        failure = {"cause": "runtime_lost", "attempt": attempt["number"], "confirmed_at": self.clock(),
+                   "missing_since": attempt["missing_since"], "termination_cause": "unknown"}
+        if attempt.get("host_memory"):
+            sample = attempt["host_memory"]
+            failure["last_host_memory"] = {**sample, "age_seconds": max(0, self.clock() - sample["observed_at"])}
+        self.save("runtime_loss_confirmed", phase="recovering", last_failure=failure)
 
     def _release_failed_worker(self, attempt):
         """Resume-safe release barrier: no replacement until exact-owned absence."""
@@ -441,6 +649,8 @@ class Supervisor:
                    "deadline": self.state["deadline"], "resume": checkpoint}
         self.state["attempts"].append(attempt)
         self.state.pop("worker_stall", None)  # Alerts belong to one attempt.
+        self.state.pop("host_memory_alert", None)
+        self.state.pop("drive_recovery_error", None)
         self.state.pop("kernel_absence", None)
         self.state.pop("pending_final", None)
         self.save("allocation_intent", phase="allocating")
@@ -533,10 +743,6 @@ class Supervisor:
         if self.state.get("deadline") is not None and self.clock() >= self.state["deadline"]:
             self.finish("budget_exhausted", "wall_budget_exhausted")
             return
-        if (phase == "monitoring" and self.plan.get("authorization_policy") == "renewable-v1"
-                and self.state.get("drive_authorization", {}).get("expires_at", float("inf")) <= self.clock() + 120):
-            self.finish("failed", "drive_authorization_expiring")
-            return
         if phase == "prepared":
             self.save("staging_started", phase="staging",
                       deadline=self.clock() + self.plan["max_seconds"])
@@ -605,31 +811,74 @@ class Supervisor:
         if phase != "monitoring":
             raise LifecycleError("unknown supervisor phase")
 
-        if self._finish_visible_final(attempt):
-            return
-        checkpoints = snapshots(self.store, self.plan, "checkpoint")
-        if checkpoints:
-            checkpoint = checkpoints[-1]
-            if self.state.get("checkpoint", {}).get("sha256") != checkpoint["sha256"]:
-                recover(self.store, checkpoint, self.directory / "checkpoints" / checkpoint["sha256"])
-                self.save("checkpoint_verified", checkpoint=checkpoint)
-        recover_progress(self, attempt)
+        # Drive access and owned-runtime status are independent observations.
+        # Do not let a failed host credential lookup hide a runtime outage, or
+        # let an inaccessible final artifact become a successful result.
+        self.state.pop("drive_recovery_error", None)
+        try:
+            if self._recover_monitoring_progress(attempt):
+                return
+        except DriveAccessUnavailable as exc:
+            if self.state["phase"] != "monitoring":
+                raise
+            self.save(drive_recovery_error=type(exc).__name__)
+        except Exception as exc:
+            if self.state["phase"] != "monitoring" or not self._authorization_due():
+                raise
+            # At the safety margin we must stop even if integrity verification
+            # itself failed. Preserve the failed check, never assert recovery.
+            self.save("drive_recovery_failed", drive_recovery_error=type(exc).__name__)
         endpoint = attempt["endpoint"]
-        if self.provider.lookup(endpoint) is None:
+        try:
+            present = self.provider.lookup(endpoint)
+        except Exception as exc:
+            self._runtime_status_failure(attempt, "control_plane_unknown", error=exc)
+            return
+        if present is None:
             self.runtime_absent(attempt)
             return
         attempt.pop("missing_since", None)
         attempt["missing_observations"] = 0
         if (self.plan["fault_after_checkpoint"] and not self.state.get("fault_injected")
-                and self.state.get("checkpoint") and attempt["number"] == 1):
+                and self.state.get("checkpoint") and attempt["number"] == 1
+                and not self._authorization_due()):
             # Durable intent makes a timed-out stop retry safe; only this exact owned endpoint.
             self.save("proof_fault_requested", fault_pending=True,
                       proof_checkpoint=self.state.get("proof_checkpoint") or self.state["checkpoint"])
             self.provider.release(endpoint)
             self.save("proof_fault_injected", fault_injected=True, fault_pending=False)
             return
-        observed = self.provider.observe(endpoint, self.plan, attempt,
-            None if self.plan.get("authorization_policy") == "renewable-v1" else self.token())
+        # Obtain a legacy token outside the observation try block: a host
+        # authorization failure is not a runtime-status failure.
+        access = None if self.plan.get("authorization_policy") == "renewable-v1" else self.token()
+        try:
+            observed = self.provider.observe(endpoint, self.plan, attempt, access)
+        except RuntimeStatusUnavailable as exc:
+            self._runtime_status_failure(attempt, exc.signal, error=exc)
+            return
+        except Exception as exc:
+            self._runtime_status_failure(attempt, "status_evidence_invalid", error=exc)
+            return
+        if (not isinstance(observed, dict) or
+                observed.get("state") not in ("starting", "preparing", "running", "completed", "failed", "persistence_failed")
+                or ("attempt" in observed and (type(observed["attempt"]) is not int
+                    or observed["attempt"] != attempt["number"]))):
+            self._runtime_status_failure(attempt, "status_evidence_invalid")
+            return
+        self._runtime_status_restored(attempt)
+        if attempt.get("progress_catalog_pending"):
+            # A readable but stale status file is not enough to revert to
+            # exact-receipt mode. Require the observed receipts to agree with
+            # the latest verified current-attempt catalogue heads.
+            def caught_up(kind):
+                head = self.state.get(kind, {})
+                reference = observed.get(kind + "_commit")
+                if head.get("commit", {}).get("attempt") != attempt["number"]:
+                    return not reference
+                return isinstance(reference, dict) and all(
+                    reference.get(key) == head.get(key) for key in ("id", "sha256", "bytes"))
+            if all(caught_up(kind) for kind in ("logs", "artifacts")):
+                attempt.pop("progress_catalog_pending", None)
         previous_worker = self.state.get("worker", {})
         # A malformed provider/worker timestamp must never poison the strict
         # JSON journal. Absence of a valid heartbeat is not proof of death.
@@ -649,13 +898,45 @@ class Supervisor:
             # A list request above can race publication. Persist the exact ref first;
             # the next tick recovers it even if Drive search has not indexed it yet.
             self.save("terminal_commit_reported")
+            if self._authorization_due():
+                try:
+                    if self._finish_visible_final(attempt):
+                        return
+                except Exception as exc:
+                    if self.state["phase"] != "monitoring":
+                        raise
+                    self.save("drive_recovery_failed", drive_recovery_error=type(exc).__name__)
+                self.finish("failed", "drive_authorization_expiring")
         elif (failure_signal == "finished_without_final"
                 and observed.get("state") not in {"failed", "persistence_failed"}):
-            self._reconcile_finished_worker(attempt, observed)
+            if self._authorization_due():
+                try:
+                    if self._finish_visible_final(attempt):
+                        return
+                except Exception as exc:
+                    if self.state["phase"] != "monitoring":
+                        raise
+                    self.save("drive_recovery_failed", drive_recovery_error=type(exc).__name__)
+                self.finish("failed", "drive_authorization_expiring")
+            else:
+                self._reconcile_finished_worker(attempt, observed)
         elif failure_signal is not None:
             self._worker_failed(attempt, observed, failure_signal)
         elif observed.get("state") in {"failed", "persistence_failed"}:
             self.finish("failed", "runtime_" + observed["state"])
+        elif self._authorization_due():
+            # A readable status file is not necessarily a live worker. A
+            # stale heartbeat plus failed token delivery is ambiguous rather
+            # than evidence that the credential itself was revoked.
+            self._observe_worker_heartbeat(attempt, observed)
+            delivery = self.state.get("drive_authorization", {}).get("delivery", {})
+            stall = self.state.get("worker_stall", {})
+            if (stall.get("attempt") == attempt["number"] and delivery.get("stage") == "delivery"
+                    and delivery.get("state") == "retrying"
+                    and observed.get("reason") not in ("drive_authorization_expiring", "drive_authorization_unavailable")):
+                self._runtime_status_failure(attempt, "worker_heartbeat_stale_with_delivery_failure")
+            else:
+                self.finish("failed", "drive_authorization_expiring")
         elif (observed.get("state") == "starting"
               and self.clock() - attempt.get("bootstrapped_at", attempt["allocated_at"]) > 180):
             self.finish("failed", "worker_start_timeout")
@@ -667,11 +948,16 @@ class Supervisor:
                 self.save("kernel_absence_cleared", event_details={
                     "attempt": attempt["number"], "observed_at": observed["observed_at"]})
             self._observe_worker_heartbeat(attempt, observed)
+        if self.state["phase"] == "monitoring" and self.state.get("drive_recovery_error"):
+            self.save("attention_required", connectivity="unknown",
+                      attention="Drive recovery unavailable; owned runtime status responded")
 
     def advance(self):
         try:
             self.tick()
-            if self.state.pop("connectivity", None):
+            monitoring_unavailable = (self.state["phase"] == "monitoring" and
+                (self.state["attempts"][-1].get("runtime_status") or self.state.get("drive_recovery_error")))
+            if not monitoring_unavailable and self.state.pop("connectivity", None):
                 self.state.pop("attention", None)
                 self.save("connection_restored")
         except AllocationRejected as exc:

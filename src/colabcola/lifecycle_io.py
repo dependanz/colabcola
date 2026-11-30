@@ -15,6 +15,18 @@ class LifecycleError(RuntimeError):
     pass
 
 
+class DriveAccessUnavailable(LifecycleError):
+    """Drive credentials or transport failed; not a snapshot integrity verdict."""
+
+
+class RuntimeStatusUnavailable(LifecycleError):
+    """An owned runtime status path failed, not proof of allocation death."""
+
+    def __init__(self, message, *, signal="runtime_proxy_unavailable"):
+        super().__init__(message)
+        self.signal = signal
+
+
 class AllocationRejected(LifecycleError):
     """Definitive provider refusal: stop rather than allocate repeatedly."""
     pass
@@ -118,10 +130,11 @@ class DriveStore:
             except urllib.error.HTTPError as exc:
                 # Never include the request URL, body or credentials in errors.
                 if exc.code not in (429, 500, 502, 503, 504) or retry == 2:
-                    raise LifecycleError(f"Drive HTTP {exc.code}") from None
+                    error = DriveAccessUnavailable if exc.code in (401, 403, 408, 429, 500, 502, 503, 504) else LifecycleError
+                    raise error(f"Drive HTTP {exc.code}") from None
             except (TimeoutError, urllib.error.URLError):
                 if retry == 2:
-                    raise LifecycleError("Drive connection unavailable") from None
+                    raise DriveAccessUnavailable("Drive connection unavailable") from None
             time.sleep(min(0.25 * 2**retry, self.remaining()))
         raise LifecycleError("Drive request failed")
 

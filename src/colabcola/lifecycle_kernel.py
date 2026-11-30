@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import re
 import time
-from .lifecycle_io import LifecycleError
+from .lifecycle_io import LifecycleError, RuntimeStatusUnavailable
 
 
 def sanitized_exception_class(value):
@@ -133,7 +133,7 @@ class WorkloadExecution:
             self.client.start()
         except Exception as exc:
             _close(self.client)
-            raise LifecycleError("workload kernel connection failed: " + type(exc).__name__) from None
+            raise RuntimeStatusUnavailable("workload kernel connection failed: " + type(exc).__name__, signal="kernel_channel_unavailable") from None
 
     def submit(self, code):
         if self.state != "attached":
@@ -150,7 +150,7 @@ class WorkloadExecution:
         import queue
         wire = self.client._manager.client
         if not wire.connection_ready.is_set():
-            raise LifecycleError("workload kernel connection lost")
+            raise RuntimeStatusUnavailable("workload kernel connection lost", signal="kernel_channel_unavailable")
         # No output text or remote exception values enter the public journal.
         for channel in (wire.iopub_channel, wire.shell_channel):
             for _ in range(64):

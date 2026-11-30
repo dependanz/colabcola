@@ -577,6 +577,99 @@ interrupt/restart acceptance tests, large-input page-cache control, and long
 real-Colab workload are still separate release gates for issue #18.
 
 
+## Host-memory pressure diagnostics (issue #45, development M1)
+
+For each newly recovered current-attempt log snapshot, the supervisor reads
+the verified `runtime/host-telemetry.json` member and records bounded facts
+under the corresponding attempt's `host_memory` in `state.json`.
+The sample carries its timestamp, log snapshot SHA-256, available/total
+host RAM, memory PSI avg10, available cgroup v2 OOM counters, and conditions.
+This happens before a subsequent runtime status request, so a warning can
+reach stderr even if that request stalls.
+
+The initial diagnostic thresholds are:
+
+- Available host RAM below 10%: warning; below 5%: critical.
+- Host or cgroup memory PSI `some avg10 >= 10%`: warning.
+- Host or cgroup memory PSI `full avg10 >= 5%`: critical.
+- An increase in a comparable cgroup v2 `oom`, `oom_kill`, or
+  `oom_group_kill` counter within the same attempt: critical. An initial
+  nonzero counter or reset is not evidence of a new OOM event.
+
+Warnings recommend `high_mem` or reducing workload memory consumption.
+An active warning is attempt-scoped; the journal records severity changes
+and recovery rather than repeating identical warnings on every poll.
+A stale sample (age greater than max(120 s, 10 * poll_seconds)), missing
+metrics, invalid values, and out-of-order observations cannot falsely clear
+an active condition. Samples more than five seconds ahead of the controller
+clock are rejected. The last accepted observation remains available after
+restart and is retained in attempt history on replacement.
+
+This is best-effort diagnostic evidence, not proof that a workload was
+OOM-killed. Neither a memory warning nor an OOM counter increase alone
+authorizes release, replacement, or changes to the recipe. The worker's
+existing log publication path may not observe a sudden freeze or pressure
+before it begins publishing logs. Runtime-unresponsiveness handling and
+authorization failure precedence are separate issue #45 milestones.
+
+
+## Runtime-status failure precedence (issue #45, development M2)
+
+Monitoring now attempts verified final and progress recovery before applying
+the runtime Drive lease safety margin. A credential/transport access failure
+on Drive is not an integrity verdict and does not prevent an independent
+owned-runtime status observation. An accessible verified final result takes
+precedence over authorization expiration, including publication racing the
+last status probe. An unverified final reference is never success.
+
+The controller persists a current-attempt `runtime_status` episode on loss of
+status access. A valid owned status response closes the episode; a successful
+allocation-list request by itself does not. The initial policy is a fixed
+120-second grace, evaluated between bounded provider requests, measured from
+the first qualifying owned-status-path failure, with at least two qualifying
+observations. Control-plane or invalid-evidence uncertainty does not spend that
+grace; a new qualifying sequence starts its own clock. Persistent
+owned proxy, runtime access, kernel-channel or assignment-list inconsistency
+can end monitoring after this bound. Repeated direct-absence observations
+still use the existing exact-release/reconciliation checkpoint retry path
+when absence is confirmed; an unresolved absence episode cannot keep
+extending the shorter status grace indefinitely. General control-plane or
+invalid-status uncertainty alone does not authorize an early release; it
+remains subject to the existing wall budget and authorization guard.
+
+Terminal diagnoses distinguish:
+
+- `runtime_unresponsive`: repeated runtime proxy failures for at least
+  120 seconds without newly recovered recent verified worker telemetry.
+  This identifies the failed observation path, not proven VM death.
+- `runtime_status_unavailable`: the runtime's status cannot be established
+  at the monitoring or authorization bound (for example, contradictory
+  assignment observations, access denial, kernel-channel loss, unknown
+  control-plane connectivity, or a stale worker heartbeat with token delivery
+  failure at the authorization margin). A stale heartbeat by itself remains
+  a warning, not a release signal.
+- `drive_authorization_expiring`: the owned status path responds and no
+  stronger contradictory evidence is available. The runtime-side independent
+  lease watchdog is unchanged.
+- Confirmed allocation loss and authenticated worker failure retain their
+  existing separately verified recovery paths.
+
+The state and managed CLI JSON retain `runtime_diagnostics` for status
+failures: attempt, elapsed time, signal and count, stop trigger, last
+available verified memory sample with age, delivery stage and state, and
+suspected cause. A critical sample observed within 120 seconds before the
+outage began can support suspected host-memory exhaustion for a sustained
+proxy failure; the termination cause remains unknown. Memory pressure and
+status failure do not authorize a replacement allocation. A failed run must
+pass the exact-owned release/reconciliation barrier; uncertain cleanup stays
+pending with the original diagnostic reason across supervisor restart.
+
+These are observation-time and safety policies, not guaranteed real-time
+interruption of in-flight network requests. The existing run-wide deadline,
+cancellation and worker watchdog remain in effect. A verified publication
+may be recovered later without changing the recorded terminal outcome.
+
+
 ## Large remote-input cache control (issue #18)
 
 For remote inputs, the notebook retains the exact target paths, byte-count and
