@@ -27,6 +27,67 @@ class RuntimeStatusUnavailable(LifecycleError):
         self.signal = signal
 
 
+WORKLOAD_EXECUTION_MEMBER = "runtime/workload-execution.json"
+WORKLOAD_FAILURE_REASONS = frozenset({
+    "workload_timeout", "workload_finalization_reserve", "output_drain_failed",
+    "output_drain_timeout", "checkpoint_publication_failed", "checkpoint_teardown_timeout",
+    "process_termination_unconfirmed", "execution_interrupted",
+})
+
+
+def workload_execution_record(value, identity, attempt):
+    """Project only typed attempt-bound facts from owned status or verified logs."""
+    import math
+    import re
+    if (not isinstance(value, dict) or type(value.get("schema")) is not int or value["schema"] != 1
+            or any(value.get(key) != identity[key] for key in ("run_id", "job_id"))
+            or type(value.get("attempt")) is not int or value["attempt"] != attempt
+            or value.get("phase") not in ("failure_observed", "teardown_complete")):
+        return None
+    at = value.get("at")
+    if type(at) not in (int, float) or not math.isfinite(at) or not 0 < at < 253402300800:
+        return None
+    facts = value.get("execution")
+    if not isinstance(facts, dict) or not isinstance(facts.get("reason"), str) or facts["reason"] not in WORKLOAD_FAILURE_REASONS:
+        return None
+    timeout = facts.get("timeout_seconds")
+    if type(timeout) is not int or not 0 < timeout <= 2**31 - 1:
+        return None
+    if type(facts.get("timeout_fired")) is not bool or facts["timeout_fired"] != (facts["reason"] == "workload_timeout"):
+        return None
+    public = {"reason": facts["reason"], "timeout_seconds": timeout, "timeout_fired": facts["timeout_fired"]}
+    for key in ("kill_requested", "leader_reaped", "group_kill_sent", "group_absent_at_signal", "leader_kill_sent"):
+        if type(facts.get(key)) is bool:
+            public[key] = facts[key]
+    for key in ("group_kill_error", "leader_wait_error", "journal_error"):
+        if isinstance(facts.get(key), str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", facts[key]):
+            public[key] = facts[key]
+    if facts.get("checkpoint") in ("not_configured", "pending", "completed", "incomplete", "failed", "not_started"):
+        public["checkpoint"] = facts["checkpoint"]
+    elapsed = facts.get("elapsed_seconds")
+    if type(elapsed) in (int, float) and math.isfinite(elapsed) and 0 <= elapsed <= 10**9:
+        public["elapsed_seconds"] = elapsed
+    for name in ("stdout", "stderr"):
+        channel = facts.get(name)
+        if not isinstance(channel, dict):
+            continue
+        detail = {}
+        for key in ("reader", "display"):
+            if channel.get(key) in ("completed", "failed", "incomplete"):
+                detail[key] = channel[key]
+        for key in ("reader_error", "display_error"):
+            if isinstance(channel.get(key), str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", channel[key]):
+                detail[key] = channel[key]
+        for key in ("bytes_read", "bytes_captured"):
+            if type(channel.get(key)) is int and 0 <= channel[key] <= 2**63 - 1:
+                detail[key] = channel[key]
+        if type(channel.get("eof")) is bool:
+            detail["eof"] = channel["eof"]
+        public[name] = detail
+    return {"schema": 1, "run_id": identity["run_id"], "job_id": identity["job_id"],
+            "attempt": attempt, "phase": value["phase"], "at": at, "execution": public}
+
+
 class AllocationRejected(LifecycleError):
     """Definitive provider refusal: stop rather than allocate repeatedly."""
     pass
