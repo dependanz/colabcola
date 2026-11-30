@@ -98,6 +98,8 @@ def terminal_completed_receipt(final, plan, attempt):
     """
     if not plan.get("artifact_groups"):
         return "not_configured", None
+    if final is None:
+        return "unconfirmed", None
     if not snapshot_identity_valid(final, plan, attempt, "final"):
         return "invalid", None
     if "attempt.json" not in final["commit"]["members"]:
