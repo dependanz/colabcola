@@ -18,7 +18,8 @@ from .lifecycle_auth import authorization_health
 from .lifecycle_memory import read_host_memory, memory_alert
 from .lifecycle_io import (DriveStore, LifecycleError, DriveAccessUnavailable, RuntimeStatusUnavailable,
                            AllocationRejected, atomic, digest, encoded,
-                           publish, read_regular, recover, relative, snapshots, publish_files, verified_inputs, INPUT_BYTES, ARTIFACT_BYTES, RESULT_METADATA_BYTES)
+                           publish, read_regular, recover, relative, snapshots, publish_files, verified_inputs, INPUT_BYTES, ARTIFACT_BYTES, RESULT_METADATA_BYTES,
+                           WORKLOAD_EXECUTION_MEMBER, workload_execution_record)
 
 MAX_SECONDS = 86400
 FINAL_RECONCILIATION_GRACE_SECONDS = 30.0
@@ -130,6 +131,19 @@ def reported_final(store, plan, attempt, reference):
     return reported_snapshot(store, plan, attempt, reference, "final")
 
 
+def _verified_execution_record(snapshot, root, plan, attempt):
+    member = snapshot.get("commit", {}).get("members", {}).get(WORKLOAD_EXECUTION_MEMBER)
+    if not isinstance(member, dict):
+        return None
+    raw = read_regular(root, WORKLOAD_EXECUTION_MEMBER, 65536)
+    if len(raw) != member.get("bytes") or digest(raw) != member.get("sha256"):
+        raise LifecycleError("execution evidence member integrity mismatch")
+    try:
+        return workload_execution_record(json.loads(raw), plan, attempt["number"])
+    except (ValueError, TypeError):
+        return None
+
+
 def recover_progress(engine, attempt, *, force_catalog=False, terminal=False):
     """Recover current-attempt progress by exact ref or a fresh, scoped catalogue."""
     import fnmatch
@@ -205,6 +219,9 @@ def recover_progress(engine, attempt, *, force_catalog=False, terminal=False):
         # Persist the recovered snapshot, telemetry and warning transition together.
         engine.save(event, extra_event=extra_event,
                     **{field: {**latest, "local_directory": str(root)}})
+        if kind == "logs" and not terminal and engine.state["phase"] not in TERMINAL:
+            engine._record_workload_execution(attempt, _verified_execution_record(latest, root, engine.plan, attempt),
+                                              source="verified_logs")
 
 
 def recover_terminal_published(engine):
@@ -270,8 +287,47 @@ class Supervisor:
             # Verified logs reach the CLI before a later provider request can stall.
             self.observer(self.state)
 
+    def _record_workload_execution(self, attempt, record, *, source):
+        record = workload_execution_record(record, self.plan, attempt["number"])
+        if record is None or record["at"] > self.clock() + 5:
+            return
+        if ("workload_timeout_seconds" in self.plan
+                and record["execution"]["timeout_seconds"] != self.plan["workload_timeout_seconds"]):
+            return
+        previous = attempt.get("workload_execution", {})
+        rank = {"owned_status": 0, "verified_logs": 1, "verified_final": 2}
+        phase_rank = {"failure_observed": 0, "teardown_complete": 1}
+        if previous:
+            if record["execution"]["reason"] != previous["execution"]["reason"]:
+                # The first failure is durable; inconsistent later evidence must
+                # not silently rewrite it. A verified final is a separate check.
+                return
+            if phase_rank[record["phase"]] < phase_rank[previous["phase"]]:
+                return
+            if record["phase"] == previous["phase"]:
+                if rank[source] < rank[previous["source"]] or record["at"] < previous["at"]:
+                    return
+                if record["execution"] == previous["execution"] and rank[source] <= rank[previous["source"]]:
+                    return
+        current = {**record, "source": source}
+        attempt["workload_execution"] = current
+        name = "workload_failure_observed" if not previous else "workload_execution_updated"
+        self.save(name, event_details={"attempt": attempt["number"], "execution": record["execution"],
+                                      "execution_phase": record["phase"], "source": source})
+
+    def _execution_failure(self):
+        attempts = self.state.get("attempts", [])
+        return attempts[-1].get("workload_execution") if attempts else None
+
     def finish(self, outcome, reason=None):
         self.state.pop("pending_final", None)
+        failure = self._execution_failure()
+        if failure and outcome not in ("completed", "cancelled"):
+            original = reason
+            reason = failure["execution"]["reason"]
+            outcome = "failed"
+            self.state["execution_diagnostics"] = {**failure, "stop_trigger": original,
+                "final_artifacts_recovered": bool(self.state.get("final"))}
         self.save("cleanup_requested", phase="cleanup", outcome=outcome, reason=reason)
         self.cleanup()
 
@@ -288,7 +344,8 @@ class Supervisor:
                     attempt["released"] = True
             if endpoint and not attempt.get("released"):
                 release = self.provider.release(endpoint)
-                if self.state.get("reason") in ("runtime_unresponsive", "runtime_status_unavailable"):
+                if (self.state.get("reason") in ("runtime_unresponsive", "runtime_status_unavailable")
+                        or self.state.get("execution_diagnostics")):
                     # A monitoring failure is not proof of absence. Do not mark
                     # release complete without an exact allocation reconciliation.
                     if self.provider.reconcile(attempt["allocation_id"], self.plan["gpu"]) is not None:
@@ -407,6 +464,12 @@ class Supervisor:
             diagnostics["drive_recovery_error"] = recovery_error
         # Persist the terminal reason and cleanup intent in one journal write.
         self.state.pop("pending_final", None)
+        failure = self._execution_failure()
+        if failure:
+            diagnostics["runtime_status_reason"] = reason
+            self.state["execution_diagnostics"] = {**failure, "stop_trigger": reason,
+                "final_artifacts_recovered": False}
+            reason = failure["execution"]["reason"]
         self.save("runtime_status_monitoring_exhausted", event_details=diagnostics,
                   extra_event=("cleanup_requested", None), phase="cleanup",
                   outcome="failed", reason=reason, runtime_diagnostics=diagnostics,
@@ -497,6 +560,10 @@ class Supervisor:
         if attempt.get("host_memory"):
             sample = attempt["host_memory"]
             failure["last_host_memory"] = {**sample, "age_seconds": max(0, self.clock() - sample["observed_at"])}
+        if attempt.get("workload_execution"):
+            self.save("runtime_loss_confirmed", last_failure=failure)
+            self.finish("failed", "runtime_lost")
+            return
         self.save("runtime_loss_confirmed", phase="recovering", last_failure=failure)
 
     def _release_failed_worker(self, attempt):
@@ -519,6 +586,9 @@ class Supervisor:
             self.save("worker_failure_retry_ready", phase="recovering")
 
     def _worker_failed(self, attempt, observed, signal):
+        if attempt.get("workload_execution"):
+            self.finish("failed", signal)
+            return
         from .lifecycle_kernel import sanitized_exception_class
         kernel = observed["kernel_execution"]
         facts = {"cause": "worker_failed", "attempt": attempt["number"],
@@ -671,6 +741,20 @@ class Supervisor:
             root = recover(self.store, final, self.directory / "artifacts" / final["sha256"])
             result = verify_final(root, self.plan["job_id"])
             self.state["final"] = {**final, "local_directory": str(root)}
+            if result.get("terminal_state") != "success":
+                record = _verified_execution_record(final, root, self.plan, attempt)
+                # A final result may survive even when the live journal write
+                # failed. Bind its validated failure facts to this verified final.
+                if record is None:
+                    record = {"schema": 1, "run_id": self.plan["run_id"], "job_id": self.plan["job_id"],
+                              "attempt": attempt["number"], "phase": "teardown_complete",
+                              "at": self.clock(), "execution": result.get("execution")}
+                self._record_workload_execution(attempt, record, source="verified_final")
+            elif attempt.get("workload_execution"):
+                # Contradictory success cannot erase a durably observed failure.
+                self.save("final_artifacts_verified")
+                self.finish("failed", "execution_evidence_conflict")
+                return True
             if (root / "hardware.json").is_file():
                 hardware = json.loads(read_regular(root,"hardware.json",65536))
                 if hardware.get("job_id") != self.plan["job_id"]:
@@ -887,7 +971,10 @@ class Supervisor:
                 or heartbeat <= 0):
             observed.pop("heartbeat_at", None)
         observed["observed_at"] = self.clock()
+        execution_record = workload_execution_record(observed.pop("workload_execution", None),
+                                                     self.plan, attempt["number"])
         self.state["worker"] = observed
+        self._record_workload_execution(attempt, execution_record, source="owned_status")
         self._journal_kernel_execution_change(previous_worker, attempt, observed)
         if observed.get("hardware"):
             self.state["hardware"] = observed["hardware"]
@@ -917,6 +1004,11 @@ class Supervisor:
                     if self.state["phase"] != "monitoring":
                         raise
                     self.save("drive_recovery_failed", drive_recovery_error=type(exc).__name__)
+                self.finish("failed", "drive_authorization_expiring")
+            else:
+                self._reconcile_finished_worker(attempt, observed)
+        elif attempt.get("workload_execution") and (failure_signal is not None or observed.get("state") in {"failed", "persistence_failed"}):
+            if self._authorization_due():
                 self.finish("failed", "drive_authorization_expiring")
             else:
                 self._reconcile_finished_worker(attempt, observed)
