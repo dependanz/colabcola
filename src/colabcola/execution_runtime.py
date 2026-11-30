@@ -126,7 +126,7 @@ class _ColabcolaOutputChannel:
                 "bytes_captured": self.bytes_captured}
 
 def _colabcola_kill_workload(process, facts, deadline):
-     facts["kill_requested"] = True
+    facts["kill_requested"] = True
     try:
         if os.name == "nt":
             if process.poll() is None:
@@ -155,7 +155,7 @@ def _colabcola_run_workload(command, *, cwd, environment, deadline, timeout_seco
                            stdout_path, stderr_path, stdout_display, stderr_display,
                            capture_stdout, capture_stderr, checkpoint_thread=None,
                            checkpoint_stop=None, checkpoint_errors=None):
-     facts = {"timeout_seconds": timeout_seconds, "timeout_fired": False,
+    facts = {"timeout_seconds": timeout_seconds, "timeout_fired": False,
              "reason": None, "kill_requested": False, "leader_reaped": False,
              "checkpoint": "not_configured" if checkpoint_thread is None else "pending"}
     checkpoint_errors = checkpoint_errors if checkpoint_errors is not None else []
@@ -230,7 +230,7 @@ def _colabcola_run_workload(command, *, cwd, environment, deadline, timeout_seco
             if not channel.complete():
                 channel.stop.set()
                 if channel.reader.ident is None:
-                     channel.pipe.close()
+                    channel.pipe.close()
                 fail("output_drain_timeout", RuntimeError(channel.name + " output drain did not finish"))
             fault = channel.fault(time.monotonic())
             if fault:
