@@ -577,6 +577,42 @@ interrupt/restart acceptance tests, large-input page-cache control, and long
 real-Colab workload are still separate release gates for issue #18.
 
 
+## Host-memory pressure diagnostics (issue #45, development M1)
+
+For each newly recovered current-attempt log snapshot, the supervisor reads
+the verified `runtime/host-telemetry.json` member and records bounded facts
+under the corresponding attempt's `host_memory` in `state.json`.
+The sample carries its timestamp, log snapshot SHA-256, available/total
+host RAM, memory PSI avg10, available cgroup v2 OOM counters, and conditions.
+This happens before a subsequent runtime status request, so a warning can
+reach stderr even if that request stalls.
+
+The initial diagnostic thresholds are:
+
+- Available host RAM below 10%: warning; below 5%: critical.
+- Host or cgroup memory PSI `some avg10 >= 10%`: warning.
+- Host or cgroup memory PSI `full avg10 >= 5%`: critical.
+- An increase in a comparable cgroup v2 `oom`, `oom_kill`, or
+  `oom_group_kill` counter within the same attempt: critical. An initial
+  nonzero counter or reset is not evidence of a new OOM event.
+
+Warnings recommend `high_mem` or reducing workload memory consumption.
+An active warning is attempt-scoped; the journal records severity changes
+and recovery rather than repeating identical warnings on every poll.
+A stale sample (age greater than max(120 s, 10 * poll_seconds)), missing
+metrics, invalid values, and out-of-order observations cannot falsely clear
+an active condition. Samples more than five seconds ahead of the controller
+clock are rejected. The last accepted observation remains available after
+restart and is retained in attempt history on replacement.
+
+This is best-effort diagnostic evidence, not proof that a workload was
+OOM-killed. Neither a memory warning nor an OOM counter increase alone
+authorizes release, replacement, or changes to the recipe. The worker's
+existing log publication path may not observe a sudden freeze or pressure
+before it begins publishing logs. Runtime-unresponsiveness handling and
+authorization failure precedence are separate issue #45 milestones.
+
+
 ## Large remote-input cache control (issue #18)
 
 For remote inputs, the notebook retains the exact target paths, byte-count and
