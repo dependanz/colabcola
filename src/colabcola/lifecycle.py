@@ -147,13 +147,14 @@ def recover_progress(engine, attempt, *, force_catalog=False, terminal=False):
             candidates = [v for v in snapshots(engine.store, engine.plan, kind)
                           if v["commit"]["attempt"] == attempt["number"]]
             if reference and reference.get("id") not in {v["id"] for v in candidates} and reference.get("id") != previous.get("id"):
-                direct = reported_snapshot(engine.store, engine.plan, attempt, reference, kind)
-                # During an outage the cached reference may predate the whole
-                # catalogue. Prefer the newest listed commit, unless a verified
-                # exact reference has a strictly later step or no listed peer.
-                if (not catalogue_pending or not candidates
-                        or direct["commit"]["step"] > candidates[-1]["commit"]["step"]):
-                    candidates.append(direct)
+                # In catalogue mode the cached receipt is not authoritative.
+                # An old, unlisted or deleted receipt must not mask a newer
+                # catalogue commit or rewind an already verified current head.
+                # If nothing has been recovered yet, retain the exact-ref
+                # fallback for a commit whose listing has not caught up.
+                if (not catalogue_pending or
+                        (not candidates and previous.get("commit", {}).get("attempt") != attempt["number"])):
+                    candidates.append(reported_snapshot(engine.store, engine.plan, attempt, reference, kind))
         elif previous.get("id") and all(previous.get(k) == reference.get(k) for k in ("id", "sha256", "bytes")):
             candidates = []
         else:
