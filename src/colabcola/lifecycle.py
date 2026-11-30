@@ -289,8 +289,9 @@ class Supervisor:
         now = self.clock()
         bounded = {"runtime_proxy_unavailable", "runtime_access_unavailable",
                    "kernel_channel_unavailable", "assignment_listing_inconsistent",
-                   "assignment_unavailable"}
-        if signal not in bounded | {"control_plane_unknown", "assignment_absent", "status_evidence_invalid"}:
+                   "assignment_unavailable", "assignment_absent"}
+        if signal not in bounded | {"control_plane_unknown", "status_evidence_invalid",
+                                    "worker_heartbeat_stale_with_delivery_failure"}:
             signal = "status_evidence_invalid"
         previous = attempt.get("runtime_status", {})
         new_episode = not previous
@@ -333,7 +334,7 @@ class Supervisor:
         sample = attempt.get("host_memory")
         # A new, recent verified telemetry sample proves worker progress even
         # when the runtime proxy cannot be reached. It is not proof of proxy health.
-        recent_progress = bool(sample and sample["observed_at"] >= episode["first_seen_at"]
+        recent_progress = bool(sample and sample["observed_at"] > episode["first_seen_at"]
                                and -5 <= now - sample["observed_at"] <= RUNTIME_STATUS_GRACE_SECONDS)
         repeated_proxy_failure = (signal == "runtime_proxy_unavailable"
                                   and episode["signal_observations"] >= 2
@@ -366,10 +367,13 @@ class Supervisor:
                 diagnostics["authorization_delivery_state"] = delivery.get("state")
         if recovery_error:
             diagnostics["drive_recovery_error"] = recovery_error
+        # Persist the terminal reason and cleanup intent in one journal write.
+        self.state.pop("pending_final", None)
         self.save("runtime_status_monitoring_exhausted", event_details=diagnostics,
-                  runtime_diagnostics=diagnostics,
+                  extra_event=("cleanup_requested", None), phase="cleanup",
+                  outcome="failed", reason=reason, runtime_diagnostics=diagnostics,
                   last_failure={"cause": reason, "attempt": attempt["number"], "termination_cause": "unknown"})
-        self.finish("failed", reason)
+        self.cleanup()
 
     def _runtime_status_restored(self, attempt):
         episode = attempt.pop("runtime_status", None)
@@ -450,9 +454,12 @@ class Supervisor:
             attempt["release_evidence"] = release
         if self.state.get("fault_pending"):
             self.save("proof_fault_confirmed", fault_injected=True, fault_pending=False)
-        self.save("runtime_loss_confirmed", phase="recovering", last_failure={
-            "cause": "runtime_lost", "attempt": attempt["number"], "confirmed_at": self.clock(),
-            "missing_since": attempt["missing_since"], "termination_cause": "unknown"})
+        failure = {"cause": "runtime_lost", "attempt": attempt["number"], "confirmed_at": self.clock(),
+                   "missing_since": attempt["missing_since"], "termination_cause": "unknown"}
+        if attempt.get("host_memory"):
+            sample = attempt["host_memory"]
+            failure["last_host_memory"] = {**sample, "age_seconds": max(0, self.clock() - sample["observed_at"])}
+        self.save("runtime_loss_confirmed", phase="recovering", last_failure=failure)
 
     def _release_failed_worker(self, attempt):
         """Resume-safe release barrier: no replacement until exact-owned absence."""
@@ -795,7 +802,8 @@ class Supervisor:
         attempt.pop("missing_since", None)
         attempt["missing_observations"] = 0
         if (self.plan["fault_after_checkpoint"] and not self.state.get("fault_injected")
-                and self.state.get("checkpoint") and attempt["number"] == 1):
+                and self.state.get("checkpoint") and attempt["number"] == 1
+                and not self._authorization_due()):
             # Durable intent makes a timed-out stop retry safe; only this exact owned endpoint.
             self.save("proof_fault_requested", fault_pending=True,
                       proof_checkpoint=self.state.get("proof_checkpoint") or self.state["checkpoint"])
@@ -814,7 +822,9 @@ class Supervisor:
             self._runtime_status_failure(attempt, "status_evidence_invalid", error=exc)
             return
         if (not isinstance(observed, dict) or
-                ("attempt" in observed and observed["attempt"] != attempt["number"])):
+                observed.get("state") not in ("starting", "preparing", "running", "completed", "failed", "persistence_failed")
+                or ("attempt" in observed and (type(observed["attempt"]) is not int
+                    or observed["attempt"] != attempt["number"]))):
             self._runtime_status_failure(attempt, "status_evidence_invalid")
             return
         self._runtime_status_restored(attempt)
@@ -841,10 +851,10 @@ class Supervisor:
                 try:
                     if self._finish_visible_final(attempt):
                         return
-                except DriveAccessUnavailable as exc:
+                except Exception as exc:
                     if self.state["phase"] != "monitoring":
                         raise
-                    self.save(drive_recovery_error=type(exc).__name__)
+                    self.save("drive_recovery_failed", drive_recovery_error=type(exc).__name__)
                 self.finish("failed", "drive_authorization_expiring")
         elif (failure_signal == "finished_without_final"
                 and observed.get("state") not in {"failed", "persistence_failed"}):
@@ -852,10 +862,10 @@ class Supervisor:
                 try:
                     if self._finish_visible_final(attempt):
                         return
-                except DriveAccessUnavailable as exc:
+                except Exception as exc:
                     if self.state["phase"] != "monitoring":
                         raise
-                    self.save(drive_recovery_error=type(exc).__name__)
+                    self.save("drive_recovery_failed", drive_recovery_error=type(exc).__name__)
                 self.finish("failed", "drive_authorization_expiring")
             else:
                 self._reconcile_finished_worker(attempt, observed)
@@ -864,9 +874,18 @@ class Supervisor:
         elif observed.get("state") in {"failed", "persistence_failed"}:
             self.finish("failed", "runtime_" + observed["state"])
         elif self._authorization_due():
-            # The owned status path responded. Keep the original lease guard;
-            # the independent runtime watchdog also remains active.
-            self.finish("failed", "drive_authorization_expiring")
+            # A readable status file is not necessarily a live worker. A
+            # stale heartbeat plus failed token delivery is ambiguous rather
+            # than evidence that the credential itself was revoked.
+            self._observe_worker_heartbeat(attempt, observed)
+            delivery = self.state.get("drive_authorization", {}).get("delivery", {})
+            stall = self.state.get("worker_stall", {})
+            if (stall.get("attempt") == attempt["number"] and delivery.get("stage") == "delivery"
+                    and delivery.get("state") == "retrying"
+                    and observed.get("reason") not in ("drive_authorization_expiring", "drive_authorization_unavailable")):
+                self._runtime_status_failure(attempt, "worker_heartbeat_stale_with_delivery_failure")
+            else:
+                self.finish("failed", "drive_authorization_expiring")
         elif (observed.get("state") == "starting"
               and self.clock() - attempt.get("bootstrapped_at", attempt["allocated_at"]) > 180):
             self.finish("failed", "worker_start_timeout")
