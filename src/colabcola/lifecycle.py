@@ -304,6 +304,12 @@ class Supervisor:
                    "signal_since": now if changed else previous["signal_since"],
                    "signal_observations": 1 if changed else previous["signal_observations"] + 1,
                    "grace_seconds": RUNTIME_STATUS_GRACE_SECONDS}
+        # A preceding control-plane or invalid-evidence outage cannot spend
+        # the grace for a newly observed owned-status-path failure.
+        if signal in bounded:
+            prior_bounded = previous.get("signal") in bounded
+            episode["bounded_since"] = previous.get("bounded_since", now) if prior_bounded else now
+            episode["bounded_observations"] = previous.get("bounded_observations", 0) + 1 if prior_bounded else 1
         if error is not None:
             from .lifecycle_kernel import sanitized_exception_class
             error_type = sanitized_exception_class(type(error).__name__)
@@ -313,9 +319,8 @@ class Supervisor:
         self.save("runtime_status_unavailable_observed" if new_episode or changed else None,
                   event_details=dict(episode), connectivity="unknown",
                   attention="owned runtime status unavailable (" + signal + ")")
-        elapsed = max(0, now - episode["first_seen_at"])
-        bounded_failure = (signal in bounded and episode["observations"] >= 2
-                           and elapsed >= RUNTIME_STATUS_GRACE_SECONDS)
+        bounded_failure = (signal in bounded and episode["bounded_observations"] >= 2
+                           and now - episode["bounded_since"] >= RUNTIME_STATUS_GRACE_SECONDS)
         if not bounded_failure and not self._authorization_due():
             return
 
