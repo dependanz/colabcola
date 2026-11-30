@@ -1681,7 +1681,18 @@ def _named_execution_source() -> str:
     return source
 
 
-def _named_runtime_sources(*, drive: bool, remote_inputs: bool, environment_cache: bool = False) -> tuple[tuple[str, str], ...]:
+def _checkpoint_source(enabled):
+    if enabled:
+        return DURABLE_CHECKPOINT_SOURCE
+    return '''def _colabcola_checkpoint_config():
+    if COLABCOLA_MANIFEST.get("durable_checkpoints"):
+        raise RuntimeError("checkpoint publisher was not compiled")
+    return None
+'''
+
+
+def _named_runtime_sources(*, drive: bool, remote_inputs: bool, environment_cache: bool = False,
+                           durable_checkpoints: bool = True) -> tuple[tuple[str, str], ...]:
     helper = Path(__file__).with_name("environment_runtime.py").read_text(encoding="utf-8-sig")
     if environment_cache:
         cache_source = Path(__file__).with_name("environment_cache.py").read_text(encoding="utf-8-sig")
@@ -1696,7 +1707,7 @@ def _named_runtime_sources(*, drive: bool, remote_inputs: bool, environment_cach
     cells.extend([
         ("extraction", ((_DRIVE_EXTRACTION_SOURCE if drive else _EXTRACTION_SOURCE) + "\n" + remote).strip()),
         ("environment", (helper + "\n" + _NAMED_ENVIRONMENT_SETUP).strip()),
-        ("execution", (DURABLE_CHECKPOINT_SOURCE + "\n" + _named_execution_source()).strip()),
+        ("execution", (_checkpoint_source(durable_checkpoints) + "\n" + _named_execution_source()).strip()),
     ])
     return tuple(cells)
 
@@ -1738,15 +1749,17 @@ def runtime_cell_sources(*, isolated=False, remote_inputs=True, named_environmen
     )
 
 
-def drive_runtime_cell_sources(*, isolated=False, remote_inputs=True, named_environments=False, environment_cache=False) -> tuple[tuple[str, str], ...]:
+def drive_runtime_cell_sources(*, isolated=False, remote_inputs=True, named_environments=False, environment_cache=False,
+                               durable_checkpoints=True) -> tuple[tuple[str, str], ...]:
     """Preserve controller cell groups while omitting unused download code."""
     if named_environments:
-        return _named_runtime_sources(drive=True, remote_inputs=remote_inputs, environment_cache=environment_cache)
+        return _named_runtime_sources(drive=True, remote_inputs=remote_inputs, environment_cache=environment_cache,
+                                      durable_checkpoints=durable_checkpoints)
     remote = _REMOTE_INPUTS_SOURCE if remote_inputs else ""
     return (
         ("preflight", ((_ISOLATION_HELPERS + "\n" if isolated else "") + _GPU_CHECK_SOURCE + "\n" + _PREFLIGHT_SOURCE).strip()),
         ("acquisition", _DRIVE_ACQUISITION_SOURCE.strip()),
         ("extraction", (_DRIVE_EXTRACTION_SOURCE + "\n" + (_ISOLATION_SETUP_SOURCE if isolated else remote)).strip()),
         ("environment", (_ENVIRONMENT_SOURCE + ("\n" + remote if isolated else "")).strip()),
-        ("execution", (DURABLE_CHECKPOINT_SOURCE + "\n" + _EXECUTION_SOURCE).strip()),
+        ("execution", (_checkpoint_source(durable_checkpoints) + "\n" + _EXECUTION_SOURCE).strip()),
     )
