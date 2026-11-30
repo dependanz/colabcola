@@ -626,7 +626,9 @@ The controller persists a current-attempt `runtime_status` episode on loss of
 status access. A valid owned status response closes the episode; a successful
 allocation-list request by itself does not. The initial policy is a fixed
 120-second grace, evaluated between bounded provider requests, measured from
-the first observed status failure, with at least two observations. Persistent
+the first qualifying owned-status-path failure, with at least two qualifying
+observations. Control-plane or invalid-evidence uncertainty does not spend that
+grace; a new qualifying sequence starts its own clock. Persistent
 owned proxy, runtime access, kernel-channel or assignment-list inconsistency
 can end monitoring after this bound. Repeated direct-absence observations
 still use the existing exact-release/reconciliation checkpoint retry path
