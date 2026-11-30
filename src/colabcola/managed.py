@@ -127,7 +127,23 @@ class Progress:
                 # The journal retains *every* historical preflight, including an
                 # earlier refusal before the user explicitly allowed a runtime.
                 # A recovered failure must not look like a new launch failure.
-                if not name.startswith("preflight_"):
+                if name == "host_memory_pressure":
+                    level = event["level"]
+                    self.say(f"Warning: {'Severe' if level == 'critical' else 'Elevated'} host memory pressure")
+                    sample = event["telemetry"]
+                    if sample["memory_total_bytes"] is not None:
+                        self.say(f"Host RAM available: {sample['memory_available_bytes'] / 1024**3:.2f} / "
+                                 f"{sample['memory_total_bytes'] / 1024**3:.2f} GiB")
+                    if sample["psi"]:
+                        self.say("Memory PSI avg10: " + ", ".join(
+                            f"{key.removesuffix('_avg10')}={value:.2f}%"
+                            for key, value in sorted(sample["psi"].items())))
+                    if any(key in event["conditions"] for key in ("oom", "oom_kill", "oom_group_kill")):
+                        self.say("Host memory: cgroup OOM event counter increased; workload cause not established")
+                    self.say("Consider requesting high_mem or reducing workload host-memory consumption.")
+                elif name == "host_memory_pressure_cleared":
+                    self.say("Host memory: pressure warning cleared by fresh telemetry")
+                elif not name.startswith("preflight_"):
                     self.say(_EVENT_LABELS.get(name, name.replace("_", " ")))
                 self.sequence = event["sequence"]
         if state.get("connectivity") == "unknown" and state.get("attention"):
