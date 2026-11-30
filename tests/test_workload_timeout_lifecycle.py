@@ -22,16 +22,16 @@ from colabcola.lifecycle_io import (
     WORKLOAD_EXECUTION_MEMBER, atomic, digest, encoded, publish, workload_execution_record,
 )
 from colabcola.managed import Progress, _report_result
-from test_lifecycle import LifecycleTests
+import test_lifecycle as fixtures
 from test_notebook import notebook_job
 
 
 class WorkloadLifecycleTests(unittest.TestCase):
-    setUp = LifecycleTests.setUp
-    engine = LifecycleTests.engine
-    reload = LifecycleTests.reload
-    running = LifecycleTests.running
-    final_snapshot = LifecycleTests.final_snapshot
+    setUp = fixtures.LifecycleTests.setUp
+    engine = fixtures.LifecycleTests.engine
+    reload = fixtures.LifecycleTests.reload
+    running = fixtures.LifecycleTests.running
+    final_snapshot = fixtures.LifecycleTests.final_snapshot
 
     def monitored(self):
         engine = self.running()
@@ -198,6 +198,36 @@ class ManagedNotebookDeadlineTests(unittest.TestCase):
 
     def test_exhausted_reserve_refuses_workload_launch(self):
         self.execute(clipped=True)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux worker process orchestration")
+    def test_final_publication_failure_has_three_attempts_not_an_unbounded_loop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = {"directory": str(root), "content_root": str(root / "content"),
+                      "run_id": "a"*32, "job_id": "b"*64, "attempt": 1, "files": {},
+                      "parent": "fixture", "deadline": time.time() + 90,
+                      "finalization_reserve_seconds": 30, "checkpoint_pattern": "outputs/none*.json",
+                      "log_patterns": [], "poll_seconds": 0.01}
+            path = root / "worker.json"
+            atomic(path, config)
+            process = mock.Mock()
+            process.poll.return_value = 0
+            with (mock.patch.object(worker, "DriveStore"),
+                  mock.patch.object(worker, "acquire_inputs"),
+                  mock.patch.object(worker, "verified_inputs"),
+                  mock.patch.object(worker.subprocess, "Popen", return_value=process),
+                  mock.patch.object(worker, "ExecutionWatchdog"),
+                  mock.patch.object(worker, "checkpoint_members", return_value=[]),
+                  mock.patch.object(worker, "log_members", return_value={}),
+                  mock.patch.object(worker, "safe_file", side_effect=OSError("missing bundle")) as missing,
+                  mock.patch.object(worker.time, "sleep") as sleep):
+                # If a regression tries a fourth retry, fail the test immediately.
+                sleep.side_effect = [None, None, AssertionError("unbounded final retries")]
+                worker.run(path)
+            self.assertEqual(missing.call_count, 3)
+            status = json.loads((root / "status.json").read_text())
+            self.assertEqual(status["state"], "persistence_failed")
+            self.assertEqual(status["persistence_error"], "OSError")
 
     @unittest.skipUnless(sys.platform == "linux" and hasattr(os, "pidfd_open")
                          and hasattr(signal, "pidfd_send_signal"), "Linux pidfd/session cleanup")
