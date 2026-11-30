@@ -613,6 +613,61 @@ before it begins publishing logs. Runtime-unresponsiveness handling and
 authorization failure precedence are separate issue #45 milestones.
 
 
+## Runtime-status failure precedence (issue #45, development M2)
+
+Monitoring now attempts verified final and progress recovery before applying
+the runtime Drive lease safety margin. A credential/transport access failure
+on Drive is not an integrity verdict and does not prevent an independent
+owned-runtime status observation. An accessible verified final result takes
+precedence over authorization expiration, including publication racing the
+last status probe. An unverified final reference is never success.
+
+The controller persists a current-attempt `runtime_status` episode on loss of
+status access. A valid owned status response closes the episode; a successful
+allocation-list request by itself does not. The initial policy is a fixed
+120-second grace, evaluated between bounded provider requests, measured from
+the first observed status failure, with at least two observations. Persistent
+owned proxy, runtime access, kernel-channel or assignment-list inconsistency
+can end monitoring after this bound. Repeated direct-absence observations
+still use the existing exact-release/reconciliation checkpoint retry path
+when absence is confirmed; an unresolved absence episode cannot keep
+extending the shorter status grace indefinitely. General control-plane or
+invalid-status uncertainty alone does not authorize an early release; it
+remains subject to the existing wall budget and authorization guard.
+
+Terminal diagnoses distinguish:
+
+- `runtime_unresponsive`: repeated runtime proxy failures for at least
+  120 seconds without newly recovered recent verified worker telemetry.
+  This identifies the failed observation path, not proven VM death.
+- `runtime_status_unavailable`: the runtime's status cannot be established
+  at the monitoring or authorization bound (for example, contradictory
+  assignment observations, access denial, kernel-channel loss, unknown
+  control-plane connectivity, or a stale worker heartbeat with token delivery
+  failure at the authorization margin). A stale heartbeat by itself remains
+  a warning, not a release signal.
+- `drive_authorization_expiring`: the owned status path responds and no
+  stronger contradictory evidence is available. The runtime-side independent
+  lease watchdog is unchanged.
+- Confirmed allocation loss and authenticated worker failure retain their
+  existing separately verified recovery paths.
+
+The state and managed CLI JSON retain `runtime_diagnostics` for status
+failures: attempt, elapsed time, signal and count, stop trigger, last
+available verified memory sample with age, delivery stage and state, and
+suspected cause. A critical sample observed within 120 seconds before the
+outage began can support suspected host-memory exhaustion for a sustained
+proxy failure; the termination cause remains unknown. Memory pressure and
+status failure do not authorize a replacement allocation. A failed run must
+pass the exact-owned release/reconciliation barrier; uncertain cleanup stays
+pending with the original diagnostic reason across supervisor restart.
+
+These are observation-time and safety policies, not guaranteed real-time
+interruption of in-flight network requests. The existing run-wide deadline,
+cancellation and worker watchdog remain in effect. A verified publication
+may be recovered later without changing the recorded terminal outcome.
+
+
 ## Large remote-input cache control (issue #18)
 
 For remote inputs, the notebook retains the exact target paths, byte-count and
