@@ -134,6 +134,10 @@ def recover_progress(engine, attempt, *, force_catalog=False, terminal=False):
     """Recover current-attempt progress by exact ref or a fresh, scoped catalogue."""
     import fnmatch
     worker = engine.state.get("worker", {})
+    # After loss of status access, an old worker receipt must not mask newer
+    # Drive commits. Keep catalogue mode until a valid status catches up.
+    catalogue_pending = bool(attempt.get("progress_catalog_pending"))
+    force_catalog = force_catalog or catalogue_pending
     for kind, field in (("logs", "logs"), ("artifacts", "artifacts")):
         reference = worker.get(kind + "_commit") if worker.get("attempt") == attempt["number"] else None
         if kind == "artifacts" and not (engine.plan.get("artifact_groups") or reference or engine.state.get(field)):
@@ -143,7 +147,13 @@ def recover_progress(engine, attempt, *, force_catalog=False, terminal=False):
             candidates = [v for v in snapshots(engine.store, engine.plan, kind)
                           if v["commit"]["attempt"] == attempt["number"]]
             if reference and reference.get("id") not in {v["id"] for v in candidates} and reference.get("id") != previous.get("id"):
-                candidates.append(reported_snapshot(engine.store, engine.plan, attempt, reference, kind))
+                direct = reported_snapshot(engine.store, engine.plan, attempt, reference, kind)
+                # During an outage the cached reference may predate the whole
+                # catalogue. Prefer the newest listed commit, unless a verified
+                # exact reference has a strictly later step or no listed peer.
+                if (not catalogue_pending or not candidates
+                        or direct["commit"]["step"] > candidates[-1]["commit"]["step"]):
+                    candidates.append(direct)
         elif previous.get("id") and all(previous.get(k) == reference.get(k) for k in ("id", "sha256", "bytes")):
             candidates = []
         else:
@@ -152,6 +162,17 @@ def recover_progress(engine, attempt, *, force_catalog=False, terminal=False):
             continue
         latest = candidates[-1]
         if previous.get("sha256") == latest["sha256"]:
+            continue
+        previous_commit = previous.get("commit", {})
+        comparable = catalogue_pending and previous_commit.get("attempt") == attempt["number"]
+        if comparable and latest["commit"]["step"] < previous_commit["step"]:
+            continue
+        # Catalogue entries can temporarily disappear. At the same step,
+        # a later log sample can still establish progress by its timestamp;
+        # a same-step completed-output snapshot cannot advance the group count.
+        ambiguous_order = (comparable and latest["commit"]["step"] == previous_commit["step"]
+                           and previous.get("id") not in {v["id"] for v in candidates})
+        if ambiguous_order and kind == "artifacts":
             continue
         if kind == "artifacts":
             members = latest["commit"].get("members", {})
@@ -168,10 +189,12 @@ def recover_progress(engine, attempt, *, force_catalog=False, terminal=False):
         if not terminal and engine.state["phase"] not in TERMINAL and "missing_since" in attempt:
             attempt["last_progress_recovered_at"] = engine.clock()
         extra_event = None
-        if kind == "logs" and not terminal and engine.state["phase"] not in TERMINAL:
+        if kind == "logs":
             sample = read_host_memory(latest, root, attempt["number"], engine.clock(),
                                       engine.plan.get("poll_seconds", 5), attempt.get("host_memory"))
-            if sample is not None:
+            if ambiguous_order and sample is None:
+                continue  # No verified newer telemetry to order these equal-step logs.
+            if sample is not None and not terminal and engine.state["phase"] not in TERMINAL:
                 attempt["host_memory"] = sample
                 alert, extra_event = memory_alert(sample, engine.state.get("host_memory_alert"))
                 if alert is None:
@@ -316,11 +339,20 @@ class Supervisor:
             if error_type:
                 episode["error_type"] = error_type
         attempt["runtime_status"] = episode
+        attempt["progress_catalog_pending"] = True
         self.save("runtime_status_unavailable_observed" if new_episode or changed else None,
                   event_details=dict(episode), connectivity="unknown",
                   attention="owned runtime status unavailable (" + signal + ")")
         bounded_failure = (signal in bounded and episode["bounded_observations"] >= 2
                            and now - episode["bounded_since"] >= RUNTIME_STATUS_GRACE_SECONDS)
+        # The first failed status request may have followed a fresh publication.
+        # Reconcile at that boundary and once more before stopping; intermediate
+        # ticks already use the durable catalogue mode in recover_progress().
+        if (new_episode or bounded_failure or self._authorization_due()) and not self.state.get("drive_recovery_error"):
+            try:
+                recover_progress(self, attempt, force_catalog=True)
+            except Exception as exc:
+                self.save("drive_recovery_failed", drive_recovery_error=type(exc).__name__)
         if not bounded_failure and not self._authorization_due():
             return
 
@@ -833,6 +865,19 @@ class Supervisor:
             self._runtime_status_failure(attempt, "status_evidence_invalid")
             return
         self._runtime_status_restored(attempt)
+        if attempt.get("progress_catalog_pending"):
+            # A readable but stale status file is not enough to revert to
+            # exact-receipt mode. Require the observed receipts to agree with
+            # the latest verified current-attempt catalogue heads.
+            def caught_up(kind):
+                head = self.state.get(kind, {})
+                reference = observed.get(kind + "_commit")
+                if head.get("commit", {}).get("attempt") != attempt["number"]:
+                    return not reference
+                return isinstance(reference, dict) and all(
+                    reference.get(key) == head.get(key) for key in ("id", "sha256", "bytes"))
+            if all(caught_up(kind) for kind in ("logs", "artifacts")):
+                attempt.pop("progress_catalog_pending", None)
         previous_worker = self.state.get("worker", {})
         # A malformed provider/worker timestamp must never poison the strict
         # JSON journal. Absence of a valid heartbeat is not proof of death.
