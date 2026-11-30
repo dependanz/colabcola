@@ -143,6 +143,22 @@ class Progress:
                     self.say("Consider requesting high_mem or reducing workload host-memory consumption.")
                 elif name == "host_memory_pressure_cleared":
                     self.say("Host memory: pressure warning cleared by fresh telemetry")
+                elif name == "runtime_status_unavailable_observed":
+                    self.say(f"Warning: Owned runtime status unavailable ({event['signal']}); "
+                             f"monitoring grace {event['grace_seconds']:g} s for owned-status-path failures")
+                elif name == "runtime_status_restored":
+                    self.say(f"Runtime: status access restored after {event['elapsed_seconds']:.1f} s")
+                elif name == "runtime_status_monitoring_exhausted":
+                    self.say(f"Runtime: status monitoring stopped after {event['elapsed_seconds']:.1f} s "
+                             f"({event['stop_trigger']}); cause not confirmed")
+                    if event.get("suspected_cause") == "host_memory_exhaustion":
+                        self.say("Warning: Recent critical host-memory pressure suggests memory exhaustion; "
+                                 "consider high_mem or reducing host-memory consumption")
+                    sample = event.get("last_host_memory", {})
+                    if sample.get("memory_total_bytes") is not None:
+                        self.say(f"Last verified host RAM available: {sample['memory_available_bytes'] / 1024**3:.2f} / "
+                                 f"{sample['memory_total_bytes'] / 1024**3:.2f} GiB "
+                                 f"({sample['age_seconds']:.1f} s old)")
                 elif not name.startswith("preflight_"):
                     self.say(_EVENT_LABELS.get(name, name.replace("_", " ")))
                 self.sequence = event["sequence"]
@@ -266,6 +282,14 @@ def _report_result(state, plan, directory, progress, *, existing=False):
                       "final_artifacts_status": final_status, "completed_outputs_status": completed_status,
                       "final_terminal_state": terminal_state, "viewing_existing_run": existing,
                       "run_success": success, "reason": state.get("reason"), "hardware": state.get("hardware")}
+    diagnostics = state.get("runtime_diagnostics")
+    if diagnostics:
+        summary["runtime_diagnostics"] = diagnostics
+        progress.say("Runtime diagnosis: " + str(state.get("reason")) +
+                     "; suspected cause: " + str(diagnostics.get("suspected_cause", "unknown")))
+    elif (state.get("reason") == "runtime_lost_attempt_budget_exhausted"
+          and state.get("last_failure", {}).get("last_host_memory")):
+        summary["runtime_diagnostics"] = state["last_failure"]
     if plan.get("private_inputs"):
         transport = result.get("transport") if final_directory else None
         summary["private_inputs"] = {"staging": state.get("private_input_staging", {}),
