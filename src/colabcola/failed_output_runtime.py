@@ -60,15 +60,19 @@ def _colabcola_inventory_scan(root, declarations, deadline, *,
         return expanded
 
     def advance(states, name):
-        matched = set()
+        matched, file_match = set(), False
         for parts in states:
             if not parts or (name.startswith(".") and not parts[0].startswith(".")):
                 continue
             if parts[0] == "**":
                 matched.add(parts)
+                file_match = file_match or all(part == "**" for part in parts)
             elif fnmatch.fnmatch(name, parts[0]):
                 matched.add(parts[1:])
-        return expand(matched)
+                file_match = file_match or len(parts) == 1
+        # Zero-length recursive suffixes apply to directories, not a file
+        # matched as the prefix of a pattern such as 'regular-file/**'.
+        return expand(matched), file_match
 
     def content_hash(parent_fd, name, info):
         nonlocal budget
@@ -138,7 +142,7 @@ def _colabcola_inventory_scan(root, declarations, deadline, *,
                         limitations.add("entry_limit")
                         break
                     entries += 1
-                    following = advance(states, entry.name)
+                    following, file_match = advance(states, entry.name)
                     if not following:
                         continue
                     relative = prefix + entry.name
@@ -159,7 +163,7 @@ def _colabcola_inventory_scan(root, declarations, deadline, *,
                         deeper = {parts for parts in following if parts}
                         if deeper:
                             walk(directory / entry.name, relative + "/", deeper, handle, entry.name, info, depth + 1)
-                    elif () in following:
+                    elif file_match:
                         if not stat.S_ISREG(info.st_mode):
                             limitations.add("unsafe_entry")
                             continue
@@ -190,8 +194,11 @@ def _colabcola_inventory_scan(root, declarations, deadline, *,
         limitations.add("pattern_limit")
     for declaration in declarations[:_COLABCOLA_INVENTORY_PATTERNS]:
         pattern = declaration["pattern"]
+        if len(pattern) > _COLABCOLA_INVENTORY_PATH_BYTES:
+            limitations.add("pattern_limit_or_unsafe")
+            continue
         parts = tuple(pattern.split("/"))
-        if (len(parts) > _COLABCOLA_INVENTORY_DEPTH or len(pattern) > _COLABCOLA_INVENTORY_PATH_BYTES
+        if (len(parts) > _COLABCOLA_INVENTORY_DEPTH
                 or any(part in ("", ".", "..") or "\\" in part or ":" in part for part in parts)):
             limitations.add("pattern_limit_or_unsafe")
             continue
