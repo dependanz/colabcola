@@ -1,9 +1,4 @@
-"""Portable workload execution helpers embedded verbatim in generated notebooks.
-
-The controller never waits indefinitely for a pipe, process leader, display
-sink, or checkpoint thread. A stuck kernel/filesystem is not a Python-level
-termination guarantee; the managed outer watchdog remains a separate guard.
-"""
+"""Bounded workload supervision, embedded in notebooks."""
 import codecs
 import os
 import queue
@@ -17,7 +12,6 @@ _COLABCOLA_DRAIN_STALL_SECONDS = 5.0
 _COLABCOLA_TEARDOWN_SECONDS = 5.0
 _COLABCOLA_DISPLAY_BLOCKS = 128
 _COLABCOLA_DRAIN_BLOCK_BYTES = 64 * 1024
-
 
 class _ColabcolaOutputChannel:
     def __init__(self, name, pipe, display, path, capture):
@@ -38,15 +32,12 @@ class _ColabcolaOutputChannel:
                                        name="colabcola-" + name + "-drain")
         self.forwarder = threading.Thread(target=self._display, daemon=True,
                                           name="colabcola-" + name + "-display")
-
     def start(self):
         self.forwarder.start()
         self.reader.start()
-
     def _read(self):
         try:
-            # Raw, unbuffered handles: a background thread owns their lifetime.
-            # The supervisor never closes an active reader's handle.
+            # Reader owns its raw handles.
             with self.pipe, self.path.open("wb", buffering=0) as destination:
                 while not self.stop.is_set():
                     block = self.pipe.read(_COLABCOLA_DRAIN_BLOCK_BYTES)
@@ -74,14 +65,12 @@ class _ColabcolaOutputChannel:
                         try:
                             self.queue.put_nowait(block)
                         except queue.Full:
-                            # Do not let a stalled display fill the child pipe.
-                            # Preserve captured bytes and surface an explicit error.
+                            # Never block capture on display.
                             self.display_error = "DisplayBackpressure"
         except BaseException as exc:
             self.reader_error = type(exc).__name__
         finally:
             self.reader_done.set()
-
     def _display(self):
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         try:
@@ -114,9 +103,8 @@ class _ColabcolaOutputChannel:
             self.display_error = self.display_error or type(exc).__name__
         finally:
             self.display_done.set()
-
     def fault(self, now):
-        # Snapshot the timestamps once: the worker can clear them concurrently.
+        # Read each clock value once.
         capture_since, display_since = self.capture_busy_since, self.display_busy_since
         if (capture_since is not None
                 and now - capture_since >= _COLABCOLA_DRAIN_STALL_SECONDS):
@@ -125,10 +113,8 @@ class _ColabcolaOutputChannel:
                 and now - display_since >= _COLABCOLA_DRAIN_STALL_SECONDS):
             self.display_error = self.display_error or "DisplayStalled"
         return self.reader_error or self.display_error
-
     def complete(self):
         return self.reader_done.is_set() and self.display_done.is_set()
-
     def facts(self):
         return {"reader": "failed" if self.reader_error else
                           "completed" if self.reader_done.is_set() and self.eof else "incomplete",
@@ -139,10 +125,8 @@ class _ColabcolaOutputChannel:
                 "eof": self.eof, "bytes_read": self.bytes_read,
                 "bytes_captured": self.bytes_captured}
 
-
 def _colabcola_kill_workload(process, facts, deadline):
-    """Request termination of the process group we created; report the outcome."""
-    facts["kill_requested"] = True
+     facts["kill_requested"] = True
     try:
         if os.name == "nt":
             if process.poll() is None:
@@ -159,8 +143,7 @@ def _colabcola_kill_workload(process, facts, deadline):
             else:
                 facts["group_kill_error"] = "LeaderAlreadyExited"
         else:
-            # The process is the leader of a session created by this helper.
-            # Kill even after leader exit: descendants can retain the pipes.
+            # Signal even if the group leader exited.
             os.killpg(process.pid, signal.SIGKILL)
             facts["group_kill_sent"] = True
     except ProcessLookupError:
@@ -168,13 +151,11 @@ def _colabcola_kill_workload(process, facts, deadline):
     except Exception as exc:
         facts["group_kill_error"] = type(exc).__name__
 
-
 def _colabcola_run_workload(command, *, cwd, environment, deadline, timeout_seconds,
                            stdout_path, stderr_path, stdout_display, stderr_display,
                            capture_stdout, capture_stderr, checkpoint_thread=None,
                            checkpoint_stop=None, checkpoint_errors=None):
-    """Return (leader exit code, execution error, bounded structured diagnostics)."""
-    facts = {"timeout_seconds": timeout_seconds, "timeout_fired": False,
+     facts = {"timeout_seconds": timeout_seconds, "timeout_fired": False,
              "reason": None, "kill_requested": False, "leader_reaped": False,
              "checkpoint": "not_configured" if checkpoint_thread is None else "pending"}
     checkpoint_errors = checkpoint_errors if checkpoint_errors is not None else []
@@ -188,7 +169,6 @@ def _colabcola_run_workload(command, *, cwd, environment, deadline, timeout_seco
     started = time.monotonic()
     error = None
     exited_at = None
-
     def fail(reason, exc):
         nonlocal error
         if error is None:
@@ -241,8 +221,7 @@ def _colabcola_run_workload(command, *, cwd, environment, deadline, timeout_seco
             facts["leader_wait_error"] = type(exc).__name__
             fail("process_termination_unconfirmed", RuntimeError("workload leader termination unconfirmed"))
 
-        # A single teardown deadline, not a fresh allowance for each thread.
-        # Let drains read the final buffered output after the kill, if possible.
+        # One shared teardown deadline.
         for channel in channels:
             for thread in (channel.reader, channel.forwarder):
                 if thread.ident is not None:
@@ -251,8 +230,7 @@ def _colabcola_run_workload(command, *, cwd, environment, deadline, timeout_seco
             if not channel.complete():
                 channel.stop.set()
                 if channel.reader.ident is None:
-                    # No reader ever took ownership (for example, thread start failed).
-                    channel.pipe.close()
+                     channel.pipe.close()
                 fail("output_drain_timeout", RuntimeError(channel.name + " output drain did not finish"))
             fault = channel.fault(time.monotonic())
             if fault:
