@@ -1009,6 +1009,8 @@ def prepare(args):
     plan = {"schema": 1, "run_id": uuid.uuid4().hex, "job_id": compiled.job_id,
             "directory": str(directory), "parent": args.drive_parent, "gpu": args.gpu,
             "max_attempts": args.max_attempts, "max_seconds": args.max_seconds,
+            "workload_timeout_seconds": spec.run.timeout_seconds,
+            "finalization_reserve_seconds": min(60, args.max_seconds // 2),
             "provider_backend": backend, "runtime_version": spec.runtime.version, "high_mem": high_mem,
             "authorization_policy": "renewable-v1",
             "fault_after_checkpoint": args.fault_after_checkpoint, "token_command": command,
