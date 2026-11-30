@@ -154,6 +154,31 @@ class WorkloadLifecycleTests(unittest.TestCase):
 
 
 class ManagedNotebookDeadlineTests(unittest.TestCase):
+    def test_timeout_record_precedes_real_group_termination(self):
+        from colabcola import execution_runtime as runtime
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            records = []
+            def journal(phase, facts):
+                records.append((phase, dict(facts)))
+            original_kill = runtime._colabcola_kill_workload
+            def kill(process, facts, deadline):
+                self.assertEqual(records[0][0], "failure_observed")
+                self.assertEqual(records[0][1]["reason"], "workload_timeout")
+                self.assertFalse(records[0][1]["kill_requested"])
+                return original_kill(process, facts, deadline)
+            with mock.patch.object(runtime, "_colabcola_kill_workload", side_effect=kill):
+                code, error, facts = runtime._colabcola_run_workload(
+                    [sys.executable, "-c", "import time;time.sleep(30)"], cwd=root,
+                    environment=os.environ.copy(), deadline=time.monotonic() + 1,
+                    timeout_seconds=1, stdout_path=root / "stdout.log", stderr_path=root / "stderr.log",
+                    stdout_display=io.StringIO(), stderr_display=io.StringIO(),
+                    capture_stdout=True, capture_stderr=True, journal=journal)
+            self.assertIsInstance(error, TimeoutError)
+            self.assertNotEqual(code, 0)
+            self.assertEqual([phase for phase, _ in records], ["failure_observed", "teardown_complete"])
+            self.assertTrue(records[-1][1]["leader_reaped"])
+
     def execute(self, *, clipped=False):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
