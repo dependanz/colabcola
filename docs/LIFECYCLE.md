@@ -670,6 +670,40 @@ cancellation and worker watchdog remain in effect. A verified publication
 may be recovered later without changing the recorded terminal outcome.
 
 
+## Bounded workload subprocess supervision (issue #46, development M1)
+
+Generated notebooks supervise both stdout and stderr independently. Pipe readers
+capture raw bytes to their respective logs and forward display output through
+bounded queues, so a blocked display does not hold the pipe reader. Queue
+overflow, reader or display exceptions, and capture/display writes stalled for
+five seconds become explicit execution failures, rather than silent thread
+exits. Quiet output by itself is not a stall.
+
+The workload deadline applies while the leader is running or output drains are
+still active. After leader exit, unfinished drains get a two-second grace. A
+failure requests termination of the workload-owned process group on POSIX
+(or bounded taskkill/leader termination on Windows). Teardown uses a single
+five-second allowance shared by bounded leader reaping and thread joins.
+The controller never closes a pipe while an active reader owns it. An abandoned
+capture is reported as incomplete; its captured-prefix hash is not a claim
+that all output was recovered. Durable checkpoint publication is also joined
+with the remaining teardown budget; incomplete checkpoint work is not
+serialized as complete, and authorization cleanup uses a bounded lock wait.
+
+The failed notebook still writes its normal diagnostic result/archive when
+local I/O is available. The additive result `execution` object includes the
+timeout flag, execution reason, termination request and leader-reap facts,
+stdout/stderr reader and display outcomes, byte counts, checkpoint status,
+and elapsed time. Signal delivery or leader reaping does not prove all
+descendants terminated. A Python-level bound is not a guarantee against
+uninterruptible OS I/O or a frozen VM.
+
+M1 does not change the managed lifecycle's outer process-session watchdog,
+the existing finalization reserves, or the controller's terminal-reason
+mapping. Those are separate M2 concerns; live managed timeout/recovery
+acceptance is still outstanding.
+
+
 ## Large remote-input cache control (issue #18)
 
 For remote inputs, the notebook retains the exact target paths, byte-count and
