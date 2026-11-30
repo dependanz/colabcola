@@ -448,7 +448,9 @@ def package(args):
         with output.open('x',encoding='utf-8',newline='\n') as f:
             created.append(output);json.dump(job,f,indent=2);f.write('\n')
         committed=True
-        return {'state':'packaged','job':str(output),'files_directory':str(assets),'job_id':bundle.job_id,
+        from .failed_output_diagnostics import PACKAGE_WARNING
+        warnings = [PACKAGE_WARNING] if len(normalized) > 1 and not args.artifact_group else []
+        return {'warnings':warnings,'state':'packaged','job':str(output),'files_directory':str(assets),'job_id':bundle.job_id,
                 'files':len(bundle.files),'input_bytes':bundle.raw_input_bytes,'commands':normalized,
                 **({'private_input_bytes':total, 'private_input_count':len(private_inputs)} if private_inputs else {}),
                 'execution_config':str(config_path) if config else None,
@@ -485,6 +487,8 @@ def main(argv=None):
                 result['questions_asked']=questions
                 result['answers_file']=str(save_path) if save_path else None
                 if save_path: save_answers(save_path, answers)
+            for warning in result.get("warnings", []):
+                ConsoleUI().say("Warning: " + warning)
             emit_json(result, indent=2)
             return 0
     except (SpecError,BundleError,LifecycleError,OSError,ValueError,EOFError,KeyboardInterrupt) as exc:
