@@ -37,6 +37,8 @@ _COLABCOLA_FAILURE = None
 _COLABCOLA_PROCESS_EXIT_CODE = None
 _COLABCOLA_EXECUTION_FACTS = None
 _COLABCOLA_OUTPUTS = []
+_COLABCOLA_DISCARDED_OUTPUTS = None
+_COLABCOLA_JOB_ROOT_VERIFIED = False
 _COLABCOLA_ENVIRONMENT_FACTS = {}
 _COLABCOLA_PYTHON = sys.executable
 _COLABCOLA_ISOLATION_FACTS = None
@@ -306,6 +308,7 @@ if _COLABCOLA_TERMINAL_STATE is None:
 
         COLABCOLA_PAYLOAD_CHUNKS.clear()
         archive_bytes = b""
+        _COLABCOLA_JOB_ROOT_VERIFIED = True
     except Exception as exc:
         _colabcola_fail("integrity", "integrity_failed", exc)
 '''
@@ -745,6 +748,7 @@ if _COLABCOLA_TERMINAL_STATE is None:
         _COLABCOLA_TRANSPORT_FACTS["extraction_seconds"] = (
             time.monotonic() - extraction_started_monotonic
         )
+        _COLABCOLA_JOB_ROOT_VERIFIED = True
     except Exception as exc:
         _colabcola_fail("integrity", "integrity_failed", exc)
 '''
@@ -867,7 +871,8 @@ if _COLABCOLA_TERMINAL_STATE is None:
 '''
 
 
-_EXECUTION_SOURCE: Final[str] = Path(__file__).with_name("execution_runtime.py").read_text(encoding="utf-8-sig") + "\n" + r'''
+_EXECUTION_SOURCE: Final[str] = (Path(__file__).with_name("execution_runtime.py").read_text(encoding="utf-8-sig")
+    + "\n" + Path(__file__).with_name("failed_output_runtime.py").read_text(encoding="utf-8-sig") + "\n" + r'''
 # Execute without a shell, validate outputs, and make result evidence durable.
 stdout_path = COLABCOLA_RESULT_ROOT / "stdout.log"
 stderr_path = COLABCOLA_RESULT_ROOT / "stderr.log"
@@ -1103,6 +1108,8 @@ def _colabcola_result_value():
         "terminal_state": _COLABCOLA_TERMINAL_STATE,
         "transport": _COLABCOLA_TRANSPORT_FACTS,
     }
+    if _COLABCOLA_DISCARDED_OUTPUTS is not None:
+        value["discarded_outputs"] = _COLABCOLA_DISCARDED_OUTPUTS
     if _COLABCOLA_EXECUTION_FACTS is not None:
         value["execution"] = _COLABCOLA_EXECUTION_FACTS
     if _COLABCOLA_DURABLE_CHECKPOINT_FACTS is not None:
@@ -1135,12 +1142,17 @@ def _colabcola_atomic_write(path, content):
         temporary.unlink(missing_ok=True)
 
 
-result_path = COLABCOLA_RESULT_ROOT / "result.json"
-artifacts_path = COLABCOLA_RESULT_ROOT / "artifacts.zip"
-result_bytes = _colabcola_json_bytes(_colabcola_result_value())
-_colabcola_atomic_write(result_path, result_bytes)
+def _colabcola_record_discarded_outputs():
+    global _COLABCOLA_OUTPUTS, _COLABCOLA_DISCARDED_OUTPUTS
+    _COLABCOLA_OUTPUTS = []
+    _COLABCOLA_DISCARDED_OUTPUTS = _colabcola_discarded_outputs(
+        COLABCOLA_JOB_ROOT, COLABCOLA_MANIFEST["outputs"],
+        root_verified=_COLABCOLA_JOB_ROOT_VERIFIED,
+        lifecycle_deadline=globals().get("COLABCOLA_LIFECYCLE_DEADLINE"),
+        execution_facts=_COLABCOLA_EXECUTION_FACTS)
 
-try:
+
+def _colabcola_write_artifacts(result_bytes):
     temporary_artifacts = COLABCOLA_RESULT_ROOT / ".artifacts.zip.tmp"
     with zipfile.ZipFile(
         temporary_artifacts,
@@ -1176,13 +1188,31 @@ try:
             if streamed_size != record["size"] or streamed_digest.hexdigest() != record["sha256"]:
                 raise RuntimeError(f"validated output changed before packaging: {record['path']}")
     os.replace(temporary_artifacts, artifacts_path)
+
+
+result_path = COLABCOLA_RESULT_ROOT / "result.json"
+artifacts_path = COLABCOLA_RESULT_ROOT / "artifacts.zip"
+if _COLABCOLA_TERMINAL_STATE != "success":
+    _colabcola_record_discarded_outputs()
+result_bytes = _colabcola_json_bytes(_colabcola_result_value())
+_colabcola_atomic_write(result_path, result_bytes)
+
+try:
+    _colabcola_write_artifacts(result_bytes)
 except Exception as exc:
-    temporary_artifacts.unlink(missing_ok=True)
+    (COLABCOLA_RESULT_ROOT / ".artifacts.zip.tmp").unlink(missing_ok=True)
     if _COLABCOLA_TERMINAL_STATE == "success":
         _COLABCOLA_TERMINAL_STATE = None
         _colabcola_fail("result_packaging", "output_validation_failed", exc)
+        _colabcola_record_discarded_outputs()
         result_bytes = _colabcola_json_bytes(_colabcola_result_value())
         _colabcola_atomic_write(result_path, result_bytes)
+        try:
+            # Preserve a verifiable diagnostic ZIP even when a validated
+            # workload output disappeared or changed during packaging.
+            _colabcola_write_artifacts(result_bytes)
+        except Exception:
+            (COLABCOLA_RESULT_ROOT / ".artifacts.zip.tmp").unlink(missing_ok=True)
 
 print(f"colabcola result: {result_path}")
 if artifacts_path.exists():
@@ -1215,7 +1245,7 @@ if _COLABCOLA_TERMINAL_STATE != "success":
         + "; inspect "
         + str(result_path)
     )
-'''
+''')
 
 
 _REMOTE_INPUTS_SOURCE: Final[str] = r'''
