@@ -83,6 +83,31 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("Packaging recipe",(self.workspace/"launch.log").read_text())
         self.assertEqual(json.loads((self.workspace/"workflow.json").read_text())["phase"],"ready")
 
+    def test_multi_step_packaging_warns_and_persists_hint_without_network(self):
+        self.recipe.unlink()
+        self.mapping["commands"] = [["python", "work.py"], ["python", "work.py"]]
+        save_answers(self.recipe, self.mapping)
+        with mock.patch("colabcola.lifecycle.get_token", side_effect=AssertionError("offline")), \
+             mock.patch("colabcola.lifecycle_provider.provider_for_plan", side_effect=AssertionError("offline")):
+            self.assertEqual(self.call("--prepare-only"), 0, self.err.getvalue())
+        package = json.loads((self.workspace / "packaging.json").read_text())
+        self.assertEqual(len(package["warnings"]), 1)
+        self.assertIn("[[outputs.completed]]", package["warnings"][0])
+        self.assertIn("Warning: Multi-step workload", self.err.getvalue())
+        self.assertIn("[[outputs.completed]]", (self.workspace / "launch.log").read_text())
+        self.assertEqual(self.state()["attempts"], [])
+
+    def test_completed_groups_suppress_multi_step_packaging_warning(self):
+        self.recipe.unlink()
+        self.mapping["commands"] = [["python", "work.py"], ["python", "work.py"]]
+        self.mapping["outputs"]["completed"] = [{"marker": "outputs/stage1/complete.json",
+            "files": ["result.txt"], "ready_when": {"state": "complete"}}]
+        save_answers(self.recipe, self.mapping)
+        self.assertEqual(self.call("--prepare-only"), 0, self.err.getvalue())
+        package = json.loads((self.workspace / "packaging.json").read_text())
+        self.assertEqual(package["warnings"], [])
+        self.assertNotIn("Warning: Multi-step workload", self.err.getvalue())
+
     def test_default_command_packages_preflights_executes_and_recovers_with_fake_provider(self):
         self.remote()
         self.assertEqual(self.call(),0,self.err.getvalue())
