@@ -116,11 +116,13 @@ class _ColabcolaOutputChannel:
             self.display_done.set()
 
     def fault(self, now):
-        if (self.capture_busy_since is not None
-                and now - self.capture_busy_since >= _COLABCOLA_DRAIN_STALL_SECONDS):
+        # Snapshot the timestamps once: the worker can clear them concurrently.
+        capture_since, display_since = self.capture_busy_since, self.display_busy_since
+        if (capture_since is not None
+                and now - capture_since >= _COLABCOLA_DRAIN_STALL_SECONDS):
             self.reader_error = self.reader_error or "CaptureStalled"
-        if (self.display_busy_since is not None
-                and now - self.display_busy_since >= _COLABCOLA_DRAIN_STALL_SECONDS):
+        if (display_since is not None
+                and now - display_since >= _COLABCOLA_DRAIN_STALL_SECONDS):
             self.display_error = self.display_error or "DisplayStalled"
         return self.reader_error or self.display_error
 
