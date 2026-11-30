@@ -1,0 +1,33 @@
+name = "issue45-live-telemetry"
+project = "."
+include = ["workload.py"]
+commands = [["python", "-u", "workload.py"]]
+inputs = []
+
+[environment]
+dependencies = []
+
+[compute]
+gpu = "NONE"
+high_mem = false
+
+[outputs]
+include = ["outputs/**"]
+maximum_bytes = 1048576
+checkpoints = []
+logs = []
+
+[[outputs.completed]]
+marker = "outputs/stage1/complete.json"
+files = ["data.json"]
+ready_when = { state = "complete" }
+
+[limits]
+timeout_seconds = 300
+max_seconds = 900
+max_runtimes = 1
+seed = 2026
+
+[execution]
+runtime_version = "latest"
+provider_backend = "legacy"
