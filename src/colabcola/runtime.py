@@ -38,7 +38,7 @@ _COLABCOLA_PROCESS_EXIT_CODE = None
 _COLABCOLA_EXECUTION_FACTS = None
 _COLABCOLA_OUTPUTS = []
 _COLABCOLA_DISCARDED_OUTPUTS = None
-_COLABCOLA_JOB_ROOT_VERIFIED = False
+_COLABCOLA_JOB_ROOT_IDENTITY = None
 _COLABCOLA_ENVIRONMENT_FACTS = {}
 _COLABCOLA_PYTHON = sys.executable
 _COLABCOLA_ISOLATION_FACTS = None
@@ -308,7 +308,8 @@ if _COLABCOLA_TERMINAL_STATE is None:
 
         COLABCOLA_PAYLOAD_CHUNKS.clear()
         archive_bytes = b""
-        _COLABCOLA_JOB_ROOT_VERIFIED = True
+        root_info = os.lstat(COLABCOLA_JOB_ROOT)
+        _COLABCOLA_JOB_ROOT_IDENTITY = (root_info.st_dev, root_info.st_ino)
     except Exception as exc:
         _colabcola_fail("integrity", "integrity_failed", exc)
 '''
@@ -748,7 +749,8 @@ if _COLABCOLA_TERMINAL_STATE is None:
         _COLABCOLA_TRANSPORT_FACTS["extraction_seconds"] = (
             time.monotonic() - extraction_started_monotonic
         )
-        _COLABCOLA_JOB_ROOT_VERIFIED = True
+        root_info = os.lstat(COLABCOLA_JOB_ROOT)
+        _COLABCOLA_JOB_ROOT_IDENTITY = (root_info.st_dev, root_info.st_ino)
     except Exception as exc:
         _colabcola_fail("integrity", "integrity_failed", exc)
 '''
@@ -1147,7 +1149,7 @@ def _colabcola_record_discarded_outputs():
     _COLABCOLA_OUTPUTS = []
     _COLABCOLA_DISCARDED_OUTPUTS = _colabcola_discarded_outputs(
         COLABCOLA_JOB_ROOT, COLABCOLA_MANIFEST["outputs"],
-        root_verified=_COLABCOLA_JOB_ROOT_VERIFIED,
+        root_identity=_COLABCOLA_JOB_ROOT_IDENTITY,
         lifecycle_deadline=globals().get("COLABCOLA_LIFECYCLE_DEADLINE"),
         execution_facts=_COLABCOLA_EXECUTION_FACTS)
 
