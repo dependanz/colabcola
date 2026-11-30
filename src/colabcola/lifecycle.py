@@ -15,6 +15,7 @@ import uuid
 import zipfile
 
 from .lifecycle_auth import authorization_health
+from .lifecycle_memory import read_host_memory, memory_alert
 from .lifecycle_io import (DriveStore, LifecycleError, AllocationRejected, atomic, digest, encoded,
                            publish, read_regular, recover, relative, snapshots, publish_files, verified_inputs, INPUT_BYTES, ARTIFACT_BYTES, RESULT_METADATA_BYTES)
 
@@ -164,7 +165,20 @@ def recover_progress(engine, attempt, *, force_catalog=False, terminal=False):
         event = ("late_" if terminal else "") + ("logs_verified" if kind == "logs" else "completed_artifacts_verified")
         if not terminal and engine.state["phase"] not in TERMINAL and "missing_since" in attempt:
             attempt["last_progress_recovered_at"] = engine.clock()
-        engine.save(event, **{field: {**latest, "local_directory": str(root)}})
+        extra_event = None
+        if kind == "logs" and not terminal and engine.state["phase"] not in TERMINAL:
+            sample = read_host_memory(latest, root, attempt["number"], engine.clock(),
+                                      engine.plan.get("poll_seconds", 5), attempt.get("host_memory"))
+            if sample is not None:
+                attempt["host_memory"] = sample
+                alert, extra_event = memory_alert(sample, engine.state.get("host_memory_alert"))
+                if alert is None:
+                    engine.state.pop("host_memory_alert", None)
+                else:
+                    engine.state["host_memory_alert"] = alert
+        # Persist the recovered snapshot, telemetry and warning transition together.
+        engine.save(event, extra_event=extra_event,
+                    **{field: {**latest, "local_directory": str(root)}})
 
 
 def recover_terminal_published(engine):
@@ -207,14 +221,19 @@ class Supervisor:
         self.provider, self.store, self.token, self.clock = provider, store, token, clock
         self.observer = observer
 
-    def save(self, event=None, *, event_details=None, **fields):
+    def save(self, event=None, *, event_details=None, extra_event=None, **fields):
         self.state.update(fields)
-        if event:
+        events = [(event, event_details)]
+        if extra_event is not None:
+            events.append(extra_event)
+        for name, details in events:
+            if not name:
+                continue
             row = {"sequence": len(self.state["events"]) + 1,
-                   "time": self.clock(), "event": event,
+                   "time": self.clock(), "event": name,
                    "phase": self.state["phase"]}
-            if event_details:
-                row.update(event_details)
+            if details:
+                row.update(details)
             self.state["events"].append(row)
         atomic(self.directory / "state.json", self.state)
         # Journal is the authority; regenerating this projection repairs a crash between writes.
@@ -441,6 +460,7 @@ class Supervisor:
                    "deadline": self.state["deadline"], "resume": checkpoint}
         self.state["attempts"].append(attempt)
         self.state.pop("worker_stall", None)  # Alerts belong to one attempt.
+        self.state.pop("host_memory_alert", None)
         self.state.pop("kernel_absence", None)
         self.state.pop("pending_final", None)
         self.save("allocation_intent", phase="allocating")
