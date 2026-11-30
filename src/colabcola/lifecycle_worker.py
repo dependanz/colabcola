@@ -13,9 +13,9 @@ import time
 import threading
 
 try:
-    from .lifecycle_io import DriveStore, LifecycleError, atomic, digest, encoded, publish, read_regular, recover, publish_files, safe_file, verified_inputs, INPUT_BYTES, EnvironmentCacheStorage, PrivateAssetStorage, private_input_receipts, private_input_disk_requirements
+    from .lifecycle_io import DriveStore, LifecycleError, atomic, digest, encoded, publish, read_regular, recover, publish_files, safe_file, verified_inputs, INPUT_BYTES, EnvironmentCacheStorage, PrivateAssetStorage, private_input_receipts, private_input_disk_requirements, workload_execution_record, WORKLOAD_EXECUTION_MEMBER
 except ImportError:
-    from lifecycle_io import DriveStore, LifecycleError, atomic, digest, encoded, publish, read_regular, recover, publish_files, safe_file, verified_inputs, INPUT_BYTES, EnvironmentCacheStorage, PrivateAssetStorage, private_input_receipts, private_input_disk_requirements
+    from lifecycle_io import DriveStore, LifecycleError, atomic, digest, encoded, publish, read_regular, recover, publish_files, safe_file, verified_inputs, INPUT_BYTES, EnvironmentCacheStorage, PrivateAssetStorage, private_input_receipts, private_input_disk_requirements, workload_execution_record, WORKLOAD_EXECUTION_MEMBER
 
 
 class AuthorizationEvidence:
@@ -99,6 +99,90 @@ def stop_reason(config, root, now):
     return None
 
 
+def _session_member(pid):
+    try:
+        fields = (Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
+        return int(fields[2]), int(fields[3]), int(fields[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _signal_execution_session(process, managed=False):
+    """Stop the owned executor and its same-session groups, not unrelated sessions."""
+    if not managed:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        return
+    # The executor was created with setsid. Only scan while its original leader
+    # is still unreaped; verify session identity and use pidfds, not naked PIDs.
+    if process.poll() is not None:
+        return
+    leader = _session_member(process.pid)
+    if not leader or leader[:2] != (process.pid, process.pid):
+        raise LifecycleError("owned execution session identity unavailable")
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        # Fail closed to the original exact group on older Linux hosts.
+        os.killpg(process.pid, signal.SIGKILL)
+        raise LifecycleError("same-session cleanup requires Linux pidfds")
+    handles = {}
+    try:
+        # Stop the verified leader first, then inspect its session.
+        fd = os.pidfd_open(process.pid)
+        if _session_member(process.pid) != leader:
+            os.close(fd)
+            raise LifecycleError("execution session leader identity changed")
+        handles[process.pid] = fd
+        signal.pidfd_send_signal(fd, signal.SIGSTOP)
+        # Freeze the executor and then its known descendants. Repeat the scan
+        # to catch children created before the stop. This is not a sandbox
+        # for workloads that deliberately create detached sessions.
+        for _ in range(3):
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                pid = int(entry.name)
+                if pid in handles:
+                    continue
+                before = _session_member(pid)
+                if not before or before[1] != process.pid or before[2] < leader[2]:
+                    continue
+                try:
+                    fd = os.pidfd_open(pid)
+                except ProcessLookupError:
+                    continue
+                if _session_member(pid) != before:
+                    os.close(fd)
+                    continue
+                handles[pid] = fd
+                try:
+                    signal.pidfd_send_signal(fd, signal.SIGSTOP)
+                except ProcessLookupError:
+                    pass
+            if _session_member(process.pid) != leader:
+                break
+        for pid in sorted(handles, key=lambda p: p == process.pid):
+            try:
+                signal.pidfd_send_signal(handles[pid], signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    finally:
+        # On a partial scan error, do not leave stopped processes behind.
+        for fd in handles.values():
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+        if process.poll() is None and _session_member(process.pid) == leader:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
 class ExecutionWatchdog:
     """Independent of potentially blocked Drive publication in the worker loop."""
     def __init__(self, config, root, process):
@@ -112,11 +196,15 @@ class ExecutionWatchdog:
             reason = stop_reason(self.config, self.root, time.time())
             if reason and self.process.poll() is None:
                 self.reason = reason
+                facts = {'reason': reason, 'at': time.time()}
                 try:
-                    os.killpg(self.process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                atomic(self.root / 'watchdog.json', {'reason': reason, 'at': time.time()})
+                    atomic(self.root / 'watchdog.json', facts)
+                except Exception:
+                    pass  # Journal failure must not prevent termination.
+                try:
+                    _signal_execution_session(self.process, bool(self.config.get("finalization_reserve_seconds")))
+                except Exception as exc:
+                    atomic(self.root / 'watchdog.json', {**facts, "cleanup_error": type(exc).__name__})
                 return
 
     def start(self):
@@ -228,6 +316,19 @@ def execute_notebook(config_path):
                  "COLABCOLA_ALLOCATION_ID": config.get("allocation_id")}
     # A capability in the trusted control namespace, not a credential or an
     # environment variable handed to the workload. No I/O occurs until opt-in.
+    if "finalization_reserve_seconds" in config:
+        namespace["COLABCOLA_FINALIZE_RESERVE"] = config["finalization_reserve_seconds"]
+        namespace["COLABCOLA_MANAGED_SESSION"] = True
+
+        def journal(phase, facts):
+            value = {"schema": 1, "run_id": config["run_id"], "job_id": config["job_id"],
+                     "attempt": config["attempt"], "phase": phase, "at": time.time(), "execution": facts}
+            record = workload_execution_record(value, config, config["attempt"])
+            if record is None:
+                raise LifecycleError("invalid execution journal record")
+            atomic(root / "workload-execution.json", record)
+
+        namespace["COLABCOLA_EXECUTION_JOURNAL"] = journal
     if config.get("parent"):
         namespace["COLABCOLA_ENVIRONMENT_CACHE_STORAGE"] = EnvironmentCacheStorage(
             config["parent"], token_reader(root))
@@ -424,6 +525,8 @@ def log_members(result_root, job_root, patterns, *, control_root=None):
         tail = _execution_log_tail(control_root)
         if tail is not None:
             logs["runtime/execution-tail.log"] = tail
+        if (Path(control_root) / "workload-execution.json").is_file():
+            logs[WORKLOAD_EXECUTION_MEMBER] = read_regular(control_root, "workload-execution.json", 65536)
     return logs
 
 
@@ -508,17 +611,14 @@ class CompletedArtifacts:
         return snapshot
 
 
-def _stop_execution_child(process):
-    """Kill only the worker-owned execution session, including descendants."""
+def _stop_execution_child(process, managed=False):
     if process is None:
         return
+    _signal_execution_session(process, managed)
     try:
-        # The child was created with start_new_session=True; its PID is its PGID.
-        # Kill even if the leader exited, to prevent unsupervised descendants.
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    process.wait()
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        raise LifecycleError("execution leader termination unconfirmed") from None
 
 
 def run(config_path):
@@ -537,12 +637,15 @@ def run(config_path):
     atomic(root / "started.json", {"pid": os.getpid(), "at": time.time()})
     evidence = AuthorizationEvidence() if config.get("authorization_policy") == "renewable-v1" else None
     store = DriveStore(config["parent"], config["run_id"], token_reader(root, evidence))
+    if "finalization_reserve_seconds" in config:
+        store.deadline = config["deadline"]
     status = {"state": "preparing", "attempt": config["attempt"], "checkpoint_step": 0}
     atomic(root / "status.json", status)
     process = None
     watchdog = None
     previous_handlers = {}
     received_signal = None
+    managed_session = bool(config.get("finalization_reserve_seconds"))
 
     def record_termination_signal(signum, _frame):
         nonlocal received_signal
@@ -603,10 +706,19 @@ def run(config_path):
             if watchdog.reason:
                 status["reason"] = watchdog.reason
             if time.time() >= config["deadline"] and process.poll() is None:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+                _stop_execution_child(process, managed_session)
                 status["reason"] = "wall_budget_exhausted"
             finished = process.poll() is not None
+            if (root / "workload-execution.json").is_file():
+                record = workload_execution_record(json.loads(read_regular(root, "workload-execution.json", 65536)),
+                                                   config, config["attempt"])
+                if record is not None and record != status.get("workload_execution"):
+                    status["workload_execution"] = record
+                    atomic(root / "status.json", status)
+            if managed_session and time.time() >= config["deadline"]:
+                status.update(state="persistence_failed", reason="wall_budget_exhausted")
+                atomic(root / "status.json", status)
+                return
             try:
                 artifact_snapshot = completed.publish(store) if job_root.exists() else None
                 if artifact_snapshot:
@@ -639,8 +751,6 @@ def run(config_path):
                             evidence.published(root, "logs")
                         last_log_hash = log_hash
                     last_logs = time.time()
-                failures = 0
-                status.pop("persistence_error", None)
                 if finished:
                     members = {name: safe_file(result_root, name)
                                for name in ("result.json", "artifacts.zip")}
@@ -668,18 +778,20 @@ def run(config_path):
                     if evidence:
                         evidence.published(root, "final")
                         status["authorization"] = dict(evidence.value)
+                    status.pop("persistence_error", None)
                     status.update(state="completed" if result["terminal_state"] == "success" else "failed",
                                   final_commit={k: final[k] for k in ("id", "sha256", "bytes")})
                     atomic(root / "status.json", status)
                     return
+                failures = 0
+                status.pop("persistence_error", None)
             except Exception as exc:
                 failures += 1
                 # Deliberately avoid serializing exception messages containing credentials/URLs.
                 status["persistence_error"] = type(exc).__name__
                 if failures >= 3:
                     if process.poll() is None:
-                        os.killpg(process.pid, signal.SIGKILL)
-                        process.wait()
+                        _stop_execution_child(process, managed_session)
                     status["state"] = "persistence_failed"
                     atomic(root / "status.json", status)
                     return
@@ -691,9 +803,15 @@ def run(config_path):
     except BaseException as exc:
         # Includes KeyboardInterrupt and SystemExit, not just Exception.
         # Stop the owned session before publishing a failed status or re-raising.
-        _stop_execution_child(process)
+        cleanup_error = None
+        try:
+            _stop_execution_child(process, managed_session)
+        except Exception as stop_error:
+            cleanup_error = type(stop_error).__name__
         failure_status = {**status, "state": "failed",
                           "reason": type(exc).__name__}
+        if cleanup_error:
+            failure_status["execution_cleanup_error"] = cleanup_error
         if received_signal is not None:
             failure_status["termination_signal"] = received_signal
         try:
@@ -706,18 +824,16 @@ def run(config_path):
             raise
     finally:
         try:
+            if watchdog:
+                watchdog.stop()
             # Also cover normal return paths and failures during status writing.
-            _stop_execution_child(process)
+            _stop_execution_child(process, managed_session)
         finally:
             try:
-                if watchdog:
-                    watchdog.stop()
+                for signum, handler in previous_handlers.items():
+                    signal.signal(signum, handler)
             finally:
-                try:
-                    for signum, handler in previous_handlers.items():
-                        signal.signal(signum, handler)
-                finally:
-                    lock.close()
+                lock.close()
 
 
 if __name__ == "__main__":

@@ -670,6 +670,79 @@ cancellation and worker watchdog remain in effect. A verified publication
 may be recovered later without changing the recorded terminal outcome.
 
 
+## Bounded workload subprocess supervision (issue #46, development M1)
+
+Generated notebooks supervise both stdout and stderr independently. Pipe readers
+capture raw bytes to their respective logs and forward display output through
+bounded queues, so a blocked display does not hold the pipe reader. Queue
+overflow, reader or display exceptions, and capture/display writes stalled for
+five seconds become explicit execution failures, rather than silent thread
+exits. Quiet output by itself is not a stall.
+
+The workload deadline applies while the leader is running or output drains are
+still active. After leader exit, unfinished drains get a two-second grace. A
+failure requests termination of the workload-owned process group on POSIX
+(or bounded taskkill/leader termination on Windows). Teardown uses a single
+five-second allowance shared by bounded leader reaping and thread joins.
+The controller never closes a pipe while an active reader owns it. An abandoned
+capture is reported as incomplete; its captured-prefix hash is not a claim
+that all output was recovered. Durable checkpoint publication is also joined
+with the remaining teardown budget; incomplete checkpoint work is not
+serialized as complete, and authorization cleanup uses a bounded lock wait.
+
+The failed notebook still writes its normal diagnostic result/archive when
+local I/O is available. The additive result `execution` object includes the
+timeout flag, execution reason, termination request and leader-reap facts,
+stdout/stderr reader and display outcomes, byte counts, checkpoint status,
+and elapsed time. Signal delivery or leader reaping does not prove all
+descendants terminated. A Python-level bound is not a guarantee against
+uninterruptible OS I/O or a frozen VM.
+
+For new managed plans (M2), preparation freezes `workload_timeout_seconds`
+and `finalization_reserve_seconds`, with a reserve of
+`min(60, max_seconds // 2)` seconds within the shared total budget. Preflight
+checks the timeout against the frozen manifest and the reserve against the
+plan policy. Staging, allocation and setup still consume the total budget.
+The workload deadline is the earlier of its configured timeout from workload
+start and the shared deadline minus the reserve. If the reserve clips the
+allowance, the reason is `workload_finalization_reserve`, not
+`workload_timeout`; a workload with no allowance does not launch.
+Named environment setup also respects the managed reserve. Older frozen plans
+are not rewritten and retain their original worker budget policy.
+
+Managed notebooks record execution failure before requesting termination and
+update the record after bounded teardown. The attempt-bound control file
+`workload-execution.json` is projected into owned worker status and included
+as `runtime/workload-execution.json` in log/final snapshots. The controller
+validates identity, configured timeout, known reasons and typed evidence;
+verified log/final members are rehashed. It journals
+`workload_failure_observed` and subsequent evidence upgrades. A later
+authorization, runtime-status or hard-wall stop does not replace an already
+observed workload failure reason; the stop trigger and final recovery status
+remain separately visible in `execution_diagnostics`. A verified failed result
+is a recovered diagnostic bundle, not successful execution. Known workload
+failures do not trigger replacement allocations. The total budget is not
+extended, and late recovery does not turn a failed run into success.
+
+Managed Linux workload groups are created inside the executor's session.
+The outer watchdog verifies the live session leader and signals its known
+same-session members via pidfds; ordinary launcher descendants are covered,
+while intentionally detached sessions and uninterruptible kernel I/O are
+not a containment guarantee. Older Linux hosts without usable pidfds may
+retain only the original exact-group fallback; cleanup errors are evidence,
+not proof of descendant termination. Provisioning helpers that independently
+create sessions are not changed by this workload-specific mechanism.
+
+New worker Drive transfers use the shared deadline. Consecutive final
+publication failures count toward the existing three-attempt persistence
+limit, rather than resetting the failure count before a failed final upload.
+A reserve is time available for teardown, packaging, transfer and recovery,
+not a guarantee that large files or stalled infrastructure will fit in it.
+M3 deterministic end-to-end acceptance and M4 controlled live Colab
+acceptance remain required. No inactivity-only automatic stall policy is
+introduced: a quiet but healthy compute workload is not a failure.
+
+
 ## Large remote-input cache control (issue #18)
 
 For remote inputs, the notebook retains the exact target paths, byte-count and

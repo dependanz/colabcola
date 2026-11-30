@@ -143,6 +143,20 @@ class Progress:
                     self.say("Consider requesting high_mem or reducing workload host-memory consumption.")
                 elif name == "host_memory_pressure_cleared":
                     self.say("Host memory: pressure warning cleared by fresh telemetry")
+                elif name in ("workload_failure_observed", "workload_execution_updated"):
+                    facts = event["execution"]
+                    if name == "workload_failure_observed":
+                        self.say("Workload: " + facts["reason"] + "; preserving diagnostic artifacts")
+                        if facts["timeout_fired"]:
+                            self.say(f"Workload timeout fired (configured {facts['timeout_seconds']} s)")
+                    if event["execution_phase"] == "teardown_complete":
+                        self.say("Workload teardown: leader reaped" if facts.get("leader_reaped")
+                                 else "Workload teardown: leader termination not confirmed")
+                    for channel in ("stdout", "stderr"):
+                        detail = facts.get(channel, {})
+                        for sink in ("reader", "display"):
+                            if detail.get(sink) == "failed":
+                                self.say(f"Workload {channel} {sink} failed: {detail.get(sink + '_error', 'unknown')}")
                 elif name == "runtime_status_unavailable_observed":
                     self.say(f"Warning: Owned runtime status unavailable ({event['signal']}); "
                              f"monitoring grace {event['grace_seconds']:g} s for owned-status-path failures")
@@ -282,6 +296,12 @@ def _report_result(state, plan, directory, progress, *, existing=False):
                       "final_artifacts_status": final_status, "completed_outputs_status": completed_status,
                       "final_terminal_state": terminal_state, "viewing_existing_run": existing,
                       "run_success": success, "reason": state.get("reason"), "hardware": state.get("hardware")}
+    execution = state.get("execution_diagnostics")
+    if execution:
+        summary["execution_diagnostics"] = execution
+        progress.say("Workload diagnosis: " + execution["execution"]["reason"]
+                     + ("; final diagnostic bundle verified" if final_status == "verified"
+                        else "; final diagnostic bundle missing"))
     diagnostics = state.get("runtime_diagnostics")
     if diagnostics:
         summary["runtime_diagnostics"] = diagnostics
@@ -414,6 +434,9 @@ def run_managed(command, invocation):
         count = plan["max_attempts"]
         progress.say(f"Run: {accelerator} | up to {count} "
                      f"{'runtime' if count == 1 else 'runtimes'} | {plan['max_seconds']}s total")
+    if "finalization_reserve_seconds" in plan:
+        progress.say(f"Workload budget: {plan['workload_timeout_seconds']}s | "
+                     f"finalization reserve: {plan['finalization_reserve_seconds']}s within total budget")
     progress.say(f"Provider: Google Colab ({plan.get('provider_backend', 'legacy')}) | "
                  f"runtime {plan.get('runtime_version', 'latest')} | "
                  f"high-memory {'on' if plan.get('high_mem', False) else 'off'}")

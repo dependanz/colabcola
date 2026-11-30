@@ -35,6 +35,7 @@ _COLABCOLA_RUNTIME_STARTED_MONOTONIC = time.monotonic()
 _COLABCOLA_TERMINAL_STATE = None
 _COLABCOLA_FAILURE = None
 _COLABCOLA_PROCESS_EXIT_CODE = None
+_COLABCOLA_EXECUTION_FACTS = None
 _COLABCOLA_OUTPUTS = []
 _COLABCOLA_ENVIRONMENT_FACTS = {}
 _COLABCOLA_PYTHON = sys.executable
@@ -866,58 +867,12 @@ if _COLABCOLA_TERMINAL_STATE is None:
 '''
 
 
-_EXECUTION_SOURCE: Final[str] = r'''
+_EXECUTION_SOURCE: Final[str] = Path(__file__).with_name("execution_runtime.py").read_text(encoding="utf-8-sig") + "\n" + r'''
 # Execute without a shell, validate outputs, and make result evidence durable.
 stdout_path = COLABCOLA_RESULT_ROOT / "stdout.log"
 stderr_path = COLABCOLA_RESULT_ROOT / "stderr.log"
 stdout_path.touch(exist_ok=True)
 stderr_path.touch(exist_ok=True)
-
-
-def _colabcola_kill_workload(process):
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-        if process.poll() is None:
-            process.kill()
-    else:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-
-
-def _colabcola_emit(stream, block):
-    binary = getattr(stream, "buffer", None)
-    if binary is not None:
-        binary.write(block)
-        binary.flush()
-    else:
-        stream.write(block.decode("utf-8", errors="replace"))
-        stream.flush()
-
-
-def _colabcola_drain(pipe, display, destination, capture):
-    import codecs
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    binary = getattr(display, "buffer", None)
-    while True:
-        # BufferedReader.read(n) waits for n bytes or EOF. read1 forwards
-        # currently available bytes, including tqdm's carriage-return updates.
-        block = pipe.read1(64 * 1024)
-        if not block:
-            break
-        if capture:
-            destination.write(block)
-            destination.flush()
-        if binary is not None:
-            _colabcola_emit(display, block)
-        else:
-            display.write(decoder.decode(block))
-            display.flush()
-    if binary is None:
-        display.write(decoder.decode(b"", final=True))
-        display.flush()
 
 
 if _COLABCOLA_TERMINAL_STATE is None:
@@ -980,97 +935,45 @@ if _COLABCOLA_TERMINAL_STATE is None:
             environment = _colabcola_isolated_env(_COLABCOLA_PYTHON, COLABCOLA_MANIFEST["run"]["environment"])
         environment["COLABCOLA_SEED"] = str(COLABCOLA_MANIFEST["run"]["seed"])
 
-        with stdout_path.open("wb") as stdout_file, stderr_path.open("wb") as stderr_file:
-            process = subprocess.Popen(
-                command,
-                cwd=cwd,
-                env=environment,
-                shell=False,
-                start_new_session=(os.name != "nt"),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            assert process.stdout is not None and process.stderr is not None
-            stdout_thread = threading.Thread(
-                target=_colabcola_drain,
+        if checkpoint_config is not None:
+            checkpoint_stop = threading.Event()
+            checkpoint_thread = threading.Thread(
+                target=_colabcola_checkpoint_worker,
                 args=(
-                    process.stdout,
-                    sys.stdout,
-                    stdout_file,
-                    COLABCOLA_MANIFEST["run"]["capture_stdout"],
+                    checkpoint_root,
+                    checkpoint_config,
+                    checkpoint_folder_id,
+                    checkpoint_records,
+                    checkpoint_stop,
+                    checkpoint_errors,
+                    _COLABCOLA_DURABLE_CHECKPOINT_FACTS,
                 ),
                 daemon=True,
             )
-            stderr_thread = threading.Thread(
-                target=_colabcola_drain,
-                args=(
-                    process.stderr,
-                    sys.stderr,
-                    stderr_file,
-                    COLABCOLA_MANIFEST["run"]["capture_stderr"],
-                ),
-                daemon=True,
-            )
-            stdout_thread.start()
-            stderr_thread.start()
-            if checkpoint_config is not None:
-                checkpoint_stop = threading.Event()
-                checkpoint_thread = threading.Thread(
-                    target=_colabcola_checkpoint_worker,
-                    args=(
-                        checkpoint_root,
-                        checkpoint_config,
-                        checkpoint_folder_id,
-                        checkpoint_records,
-                        checkpoint_stop,
-                        checkpoint_errors,
-                        _COLABCOLA_DURABLE_CHECKPOINT_FACTS,
-                    ),
-                    daemon=True,
-                )
-                checkpoint_thread.start()
 
-            execution_error = None
-            deadline = time.monotonic() + COLABCOLA_MANIFEST["run"][
-                "timeout_seconds"
-            ]
-            lifecycle_deadline = globals().get("COLABCOLA_LIFECYCLE_DEADLINE")
-            if lifecycle_deadline is not None:
-                deadline = min(deadline, time.monotonic() + max(0, lifecycle_deadline - time.time() - 2))
-            while process.poll() is None:
-                if checkpoint_errors:
-                    _colabcola_kill_workload(process)
-                    execution_error = RuntimeError(
-                        "durable checkpoint publication failed: "
-                        + _colabcola_sanitize_exception(checkpoint_errors[0])
-                    )
-                    break
-                if time.monotonic() >= deadline:
-                    _colabcola_kill_workload(process)
-                    execution_error = TimeoutError(
-                        "job exceeded timeout_seconds="
-                        + str(COLABCOLA_MANIFEST["run"]["timeout_seconds"])
-                    )
-                    break
-                time.sleep(1)
-            _COLABCOLA_PROCESS_EXIT_CODE = process.wait()
-
-            if checkpoint_stop is not None:
-                checkpoint_stop.set()
-            if checkpoint_thread is not None:
-                checkpoint_thread.join()
-            if execution_error is None and checkpoint_errors:
-                execution_error = RuntimeError(
-                    "durable checkpoint publication failed: "
-                    + _colabcola_sanitize_exception(checkpoint_errors[0])
-                )
-            stdout_thread.join()
-            stderr_thread.join()
-            process.stdout.close()
-            process.stderr.close()
-            if execution_error is not None:
-                raise execution_error
+        deadline = time.monotonic() + COLABCOLA_MANIFEST["run"]["timeout_seconds"]
+        deadline_reason = "workload_timeout"
+        lifecycle_deadline = globals().get("COLABCOLA_LIFECYCLE_DEADLINE")
+        if lifecycle_deadline is not None:
+            cap = time.monotonic() + lifecycle_deadline - time.time() - globals().get("COLABCOLA_FINALIZE_RESERVE", 2)
+            if cap < deadline:
+                deadline, deadline_reason = cap, "workload_finalization_reserve"
+        _COLABCOLA_PROCESS_EXIT_CODE, execution_error, _COLABCOLA_EXECUTION_FACTS = _colabcola_run_workload(
+            command, cwd=cwd, environment=environment, deadline=deadline,
+            timeout_seconds=COLABCOLA_MANIFEST["run"]["timeout_seconds"],
+            stdout_path=stdout_path, stderr_path=stderr_path,
+            stdout_display=sys.stdout, stderr_display=sys.stderr,
+            capture_stdout=COLABCOLA_MANIFEST["run"]["capture_stdout"],
+            capture_stderr=COLABCOLA_MANIFEST["run"]["capture_stderr"],
+            checkpoint_thread=checkpoint_thread, checkpoint_stop=checkpoint_stop,
+            checkpoint_errors=checkpoint_errors, managed=bool(globals().get("COLABCOLA_MANAGED_SESSION")),
+            deadline_reason=deadline_reason, journal=globals().get("COLABCOLA_EXECUTION_JOURNAL"),
+        )
+        if _COLABCOLA_EXECUTION_FACTS["checkpoint"] == "incomplete":
+            # Do not publish mutable checkpoint facts.
+            _COLABCOLA_DURABLE_CHECKPOINT_FACTS = {"configured": True, "state": "incomplete"}
+        if execution_error is not None:
+            raise execution_error
 
         if _COLABCOLA_PROCESS_EXIT_CODE != 0:
             raise RuntimeError(
@@ -1081,14 +984,17 @@ if _COLABCOLA_TERMINAL_STATE is None:
 
 
 if _COLABCOLA_DRIVE_AUTH_CONTEXT is not None:
-    with _COLABCOLA_DRIVE_AUTH_CONTEXT["lock"]:
-        for sensitive_key in (
-            "access_token",
-            "client_id",
-            "client_secret",
-            "refresh_token",
-        ):
-            _COLABCOLA_DRIVE_AUTH_CONTEXT[sensitive_key] = None
+    context = _COLABCOLA_DRIVE_AUTH_CONTEXT
+    # Checkpoint refresh can hold this lock.
+    if context["lock"].acquire(timeout=0.2):
+        try:
+            for sensitive_key in ("access_token", "client_id", "client_secret", "refresh_token"):
+                context[sensitive_key] = None
+        finally:
+            context["lock"].release()
+    else:
+        _colabcola_fail("execution", "job_failed", RuntimeError("checkpoint authorization cleanup incomplete"))
+    _COLABCOLA_DRIVE_AUTH_CONTEXT = None
 
 
 if _COLABCOLA_TERMINAL_STATE is None:
@@ -1108,10 +1014,7 @@ if _COLABCOLA_TERMINAL_STATE is None:
             for candidate in matches:
                 if candidate.is_dir():
                     continue
-                # Some Windows glob implementations yield the nonexistent
-                # static directory prefix for a trailing '**' (outputs/**).
-                # Ignore that placeholder only, not vanished output files or
-                # dangling symlinks; those must still fail validation.
+                # Windows glob may return a nonexistent '**' directory prefix.
                 if (pattern.endswith("/**")
                         and candidate == COLABCOLA_JOB_ROOT / pathlib.PurePosixPath(pattern).parent
                         and not os.path.lexists(candidate)):
@@ -1150,13 +1053,24 @@ if _COLABCOLA_TERMINAL_STATE is None:
 
 
 def _colabcola_file_evidence(path, captured):
+    facts = (_COLABCOLA_EXECUTION_FACTS or {}).get(path.stem, {})
+    incomplete = bool(captured and facts and facts.get("reader") != "completed")
+    # Hash only the confirmed prefix of an incomplete capture.
+    limit = min(path.stat().st_size, facts.get("bytes_captured", 0)) if incomplete else path.stat().st_size
+    hasher = hashlib.sha256()
+    remaining = limit
     with path.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        while remaining:
+            block = stream.read(min(1024 * 1024, remaining))
+            if not block:
+                break
+            hasher.update(block)
+            remaining -= len(block)
     return {
         "captured": captured,
-        "bytes": path.stat().st_size,
-        "sha256": digest,
-        "truncated": False,
+        "bytes": limit - remaining,
+        "sha256": hasher.hexdigest(),
+        "truncated": incomplete or remaining != 0,
     }
 
 
@@ -1189,6 +1103,8 @@ def _colabcola_result_value():
         "terminal_state": _COLABCOLA_TERMINAL_STATE,
         "transport": _COLABCOLA_TRANSPORT_FACTS,
     }
+    if _COLABCOLA_EXECUTION_FACTS is not None:
+        value["execution"] = _COLABCOLA_EXECUTION_FACTS
     if _COLABCOLA_DURABLE_CHECKPOINT_FACTS is not None:
         value["durable_checkpoints"] = _COLABCOLA_DURABLE_CHECKPOINT_FACTS
     return value
@@ -1604,7 +1520,7 @@ if _COLABCOLA_TERMINAL_STATE is None:
         if lifecycle_deadline is not None:
             # The lifecycle limit is an absolute epoch time. Preserve time for
             # output packaging, upload and owned-runtime cleanup.
-            _COLABCOLA_NAMED_SHARED_DEADLINE = float(lifecycle_deadline) - 30.0
+            _COLABCOLA_NAMED_SHARED_DEADLINE = float(lifecycle_deadline) - globals().get("COLABCOLA_FINALIZE_RESERVE", 30.0)
             environment_deadline = _COLABCOLA_NAMED_SHARED_DEADLINE
         else:
             # Standalone notebooks also bound setup; workload execution gets a
@@ -1670,12 +1586,12 @@ if _COLABCOLA_TERMINAL_STATE is None:
 
 _NAMED_EXECUTION_PREPARE = r'''
         workload_deadline = time.time() + COLABCOLA_MANIFEST["run"]["timeout_seconds"]
-        if _COLABCOLA_NAMED_SHARED_DEADLINE is not None:
-            workload_deadline = min(workload_deadline, _COLABCOLA_NAMED_SHARED_DEADLINE)
-        if time.time() >= workload_deadline:
-            raise TimeoutError("no workload time remains before finalization reserve")
+        deadline_reason = "workload_timeout"
+        if _COLABCOLA_NAMED_SHARED_DEADLINE is not None and _COLABCOLA_NAMED_SHARED_DEADLINE < workload_deadline:
+            workload_deadline, deadline_reason = _COLABCOLA_NAMED_SHARED_DEADLINE, "workload_finalization_reserve"
         named_config = json.loads(_COLABCOLA_NAMED_CONFIG_PATH.read_text(encoding="utf-8"))
         named_config["deadline"] = workload_deadline
+        named_config["deadline_reason"] = deadline_reason
         config_temporary = _COLABCOLA_NAMED_CONFIG_PATH.with_suffix(".json.tmp")
         config_temporary.write_text(json.dumps(named_config, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(config_temporary, _COLABCOLA_NAMED_CONFIG_PATH)
@@ -1707,6 +1623,16 @@ if _COLABCOLA_PROCESS_EXIT_CODE is not None:
                     or record.get("state") not in {"pending", "running", "success", "failed", "not_run"}):
                 raise RuntimeError("ordered-step evidence disagrees with the frozen recipe")
         _COLABCOLA_STEP_FACTS = step_document
+        if (_COLABCOLA_EXECUTION_FACTS and _COLABCOLA_EXECUTION_FACTS["reason"] is None
+                and step_document.get("state") == "failed" and step_document.get("deadline_exceeded") is True
+                and time.time() >= workload_deadline):
+            _COLABCOLA_EXECUTION_FACTS.update(reason=deadline_reason, timeout_fired=deadline_reason == "workload_timeout")
+            journal = globals().get("COLABCOLA_EXECUTION_JOURNAL")
+            if journal:
+                try:
+                    journal("teardown_complete", _COLABCOLA_EXECUTION_FACTS)
+                except Exception as exc:
+                    _COLABCOLA_EXECUTION_FACTS["journal_error"] = type(exc).__name__
         if _COLABCOLA_STEP_FACTS.get("failed_step") is None and _COLABCOLA_TERMINAL_STATE is not None:
             _COLABCOLA_STEP_FACTS["failed_step"] = next(
                 (record["name"] for record in records if record["state"] in {"running", "failed"}), None)
@@ -1732,14 +1658,17 @@ def _named_execution_source() -> str:
         + _NAMED_EXECUTION_PREPARE,
         1,
     )
-    legacy_deadline = '''            deadline = time.monotonic() + COLABCOLA_MANIFEST["run"][
-                "timeout_seconds"
-            ]
-            lifecycle_deadline = globals().get("COLABCOLA_LIFECYCLE_DEADLINE")
-            if lifecycle_deadline is not None:
-                deadline = min(deadline, time.monotonic() + max(0, lifecycle_deadline - time.time() - 2))'''
+    legacy_deadline = '''        deadline = time.monotonic() + COLABCOLA_MANIFEST["run"]["timeout_seconds"]
+        deadline_reason = "workload_timeout"
+        lifecycle_deadline = globals().get("COLABCOLA_LIFECYCLE_DEADLINE")
+        if lifecycle_deadline is not None:
+            cap = time.monotonic() + lifecycle_deadline - time.time() - globals().get("COLABCOLA_FINALIZE_RESERVE", 2)
+            if cap < deadline:
+                deadline, deadline_reason = cap, "workload_finalization_reserve"'''
+    if source.count(legacy_deadline) != 1:
+        raise RuntimeError("named execution deadline source mismatch")
     source = source.replace(legacy_deadline,
-        "            deadline = time.monotonic() + max(0.0, workload_deadline - time.time())", 1)
+        "        deadline = time.monotonic() + workload_deadline - time.time()", 1)
     source = source.replace("if _COLABCOLA_DRIVE_AUTH_CONTEXT is not None:\n",
         _NAMED_EXECUTION_EVIDENCE + "if _COLABCOLA_DRIVE_AUTH_CONTEXT is not None:\n", 1)
     source = source.replace('    if _COLABCOLA_DURABLE_CHECKPOINT_FACTS is not None:\n',
@@ -1752,7 +1681,18 @@ def _named_execution_source() -> str:
     return source
 
 
-def _named_runtime_sources(*, drive: bool, remote_inputs: bool, environment_cache: bool = False) -> tuple[tuple[str, str], ...]:
+def _checkpoint_source(enabled):
+    if enabled:
+        return DURABLE_CHECKPOINT_SOURCE
+    return '''def _colabcola_checkpoint_config():
+    if COLABCOLA_MANIFEST.get("durable_checkpoints"):
+        raise RuntimeError("checkpoint publisher was not compiled")
+    return None
+'''
+
+
+def _named_runtime_sources(*, drive: bool, remote_inputs: bool, environment_cache: bool = False,
+                           durable_checkpoints: bool = True) -> tuple[tuple[str, str], ...]:
     helper = Path(__file__).with_name("environment_runtime.py").read_text(encoding="utf-8-sig")
     if environment_cache:
         cache_source = Path(__file__).with_name("environment_cache.py").read_text(encoding="utf-8-sig")
@@ -1767,7 +1707,7 @@ def _named_runtime_sources(*, drive: bool, remote_inputs: bool, environment_cach
     cells.extend([
         ("extraction", ((_DRIVE_EXTRACTION_SOURCE if drive else _EXTRACTION_SOURCE) + "\n" + remote).strip()),
         ("environment", (helper + "\n" + _NAMED_ENVIRONMENT_SETUP).strip()),
-        ("execution", (DURABLE_CHECKPOINT_SOURCE + "\n" + _named_execution_source()).strip()),
+        ("execution", (_checkpoint_source(durable_checkpoints) + "\n" + _named_execution_source()).strip()),
     ])
     return tuple(cells)
 
@@ -1809,15 +1749,17 @@ def runtime_cell_sources(*, isolated=False, remote_inputs=True, named_environmen
     )
 
 
-def drive_runtime_cell_sources(*, isolated=False, remote_inputs=True, named_environments=False, environment_cache=False) -> tuple[tuple[str, str], ...]:
+def drive_runtime_cell_sources(*, isolated=False, remote_inputs=True, named_environments=False, environment_cache=False,
+                               durable_checkpoints=True) -> tuple[tuple[str, str], ...]:
     """Preserve controller cell groups while omitting unused download code."""
     if named_environments:
-        return _named_runtime_sources(drive=True, remote_inputs=remote_inputs, environment_cache=environment_cache)
+        return _named_runtime_sources(drive=True, remote_inputs=remote_inputs, environment_cache=environment_cache,
+                                      durable_checkpoints=durable_checkpoints)
     remote = _REMOTE_INPUTS_SOURCE if remote_inputs else ""
     return (
         ("preflight", ((_ISOLATION_HELPERS + "\n" if isolated else "") + _GPU_CHECK_SOURCE + "\n" + _PREFLIGHT_SOURCE).strip()),
         ("acquisition", _DRIVE_ACQUISITION_SOURCE.strip()),
         ("extraction", (_DRIVE_EXTRACTION_SOURCE + "\n" + (_ISOLATION_SETUP_SOURCE if isolated else remote)).strip()),
         ("environment", (_ENVIRONMENT_SOURCE + ("\n" + remote if isolated else "")).strip()),
-        ("execution", (DURABLE_CHECKPOINT_SOURCE + "\n" + _EXECUTION_SOURCE).strip()),
+        ("execution", (_checkpoint_source(durable_checkpoints) + "\n" + _EXECUTION_SOURCE).strip()),
     )

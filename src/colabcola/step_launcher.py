@@ -90,6 +90,7 @@ def main():
         _write(path, evidence)
         try:
             if config.get("deadline") is not None and time.time() >= config["deadline"]:
+                evidence["deadline_exceeded"] = True
                 raise TimeoutError("execution deadline reached before step start")
             if step["environment"] not in config["environments"]:
                 raise RuntimeError("step refers to an unresolved environment")
@@ -118,6 +119,7 @@ def main():
             try:
                 code = process.wait(timeout=remaining)
             except subprocess.TimeoutExpired as exc:
+                evidence["deadline_exceeded"] = True
                 raise TimeoutError("execution deadline reached during step " + step["name"]) from exc
             record["exit_code"] = code
             print("colabcola: step " + step["name"] + " exited " + str(code), flush=True)

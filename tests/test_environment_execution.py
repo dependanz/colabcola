@@ -20,15 +20,18 @@ from colabcola import runtime
 from test_notebook import notebook_job
 
 
+# Issue #46: M2 intentionally updates the shared execution supervisor
+# for managed finalization budgets and durable failure evidence.
+# Keep exact fingerprints for every transport/isolation/input combination.
 _LEGACY_SOURCE_HASHES = {
-    (False, False, False): "1da86ffe2aa4991041266643d2b0a32bf264097d1fe94dc03729e579888c4c11",
-    (False, False, True): "722747539cb6965e75f14b6a1b040d7ae07e4e155dfc086d41878a939d169722",
-    (False, True, False): "cbba62352cfa3af0c4ea53f6c46266abe7d3e5dc01f88c360a0b5b0ca07e9a35",
-    (False, True, True): "f30b6f3737476bb4525f37bf3d24467d1349c9ebe0e27961f6302379e144bea3",
-    (True, False, False): "a7223a1e50abe1caaea50d8d3a810cb28cbcfaa2b52dc86e1fbfd9bd82aba5f0",
-    (True, False, True): "6b064a66185e8d65327914beafc435203aa30ac1eaf040215c5e5e27835bbcea",
-    (True, True, False): "17d95f7f8f86c1446f1ac5b389a66ab2bf40bbc1d6970e1f3aa0d9d6a629c3b2",
-    (True, True, True): "bc7482f2cc984d2feb0003567e6d5b20b7eb7a4c198b87de28b988befd0536c1",
+    (False, False, False): "caac75306c85060d9c42eac5d16b00a0965515855c5734ace0bb9929e2f16816",
+    (False, False, True): "249e32e218fc8b3d8c87b529e42fcb4fca2614064090dac4f85ea03cfdc5215a",
+    (False, True, False): "07d5adcff3bb0e5a6f0a9e9a5d5b0474a2e9a2db319cdfaeae80dd544a76dd26",
+    (False, True, True): "c20d000d94467cecc57d19d712fbbf0c7761440ae408dc4041dc6d56ed228c9c",
+    (True, False, False): "3bf7270f767a3105e6076c9cc07a37072ee641b5ddea051075e07a04723a0aea",
+    (True, False, True): "d6f1a9c3e16fab1bf2857b75faff1a49d828049a6d28242740af2018a4ee1c45",
+    (True, True, False): "78233199fb2bc225171f2401743c7dc4a4641104d25131a7fa1cf5136d39943f",
+    (True, True, True): "2321cf993c24d471aa23dbe23f18104bbd2192bc634ba627259df608c3596579",
 }
 
 

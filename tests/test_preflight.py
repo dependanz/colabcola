@@ -45,6 +45,16 @@ class PreflightTests(unittest.TestCase):
             ("colabcola.preflight.shutil.disk_usage",SimpleNamespace(free=100*1024**3))):
             patch=mock.patch(name,return_value=value);self.patches[name]=patch.start();self.addCleanup(patch.stop)
 
+    def test_prepared_workload_and_finalization_budget_match_frozen_job(self):
+        self.assertEqual(self.plan["workload_timeout_seconds"],60)
+        self.assertEqual(self.plan["finalization_reserve_seconds"],60)
+        detail=preflight._manifest_identity(self.run,self.plan)
+        self.assertEqual(detail["workload_timeout_seconds"],60)
+        self.assertEqual(detail["finalization_reserve_seconds"],60)
+        for key in ("workload_timeout_seconds","finalization_reserve_seconds"):
+            with self.subTest(key=key),self.assertRaisesRegex(LifecycleError,"execution budget"):
+                preflight._manifest_identity(self.run,{**self.plan,key:59})
+
     def run_cli(self,*options):
         self.stdout=io.StringIO();self.stderr=io.StringIO()
         with contextlib.redirect_stdout(self.stdout),contextlib.redirect_stderr(self.stderr):
