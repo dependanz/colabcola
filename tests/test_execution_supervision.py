@@ -16,7 +16,7 @@ import unittest
 from unittest import mock
 import zipfile
 
-from colabcola import JobSpec, build_bundle, build_notebook
+from colabcola import JobSpec, bind_job_arguments, build_bundle, build_notebook
 from colabcola import execution_runtime as runtime
 from test_notebook import notebook_job
 
@@ -180,7 +180,7 @@ class WorkloadSupervisionTests(unittest.TestCase):
                           encoding="utf-8")
         mapping = notebook_job(source)
         mapping["run"]["timeout_seconds"] = 1
-        bundle = build_bundle(JobSpec.from_mapping(mapping))
+        bundle = build_bundle(bind_job_arguments(JobSpec.from_mapping(mapping, base_dir=self.root), ()))
         artifact = build_notebook(bundle)
         document = json.loads(artifact.notebook_bytes)
         content_root = self.root / "content"
