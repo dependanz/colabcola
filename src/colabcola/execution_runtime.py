@@ -160,6 +160,15 @@ def _colabcola_run_workload(command, *, cwd, environment, deadline, timeout_seco
              "reason": None, "kill_requested": False, "leader_reaped": False,
              "checkpoint": "not_configured" if checkpoint_thread is None else "pending"}
     checkpoint_errors = checkpoint_errors if checkpoint_errors is not None else []
+    if time.monotonic() >= deadline:
+        facts.update(reason=deadline_reason, timeout_fired=deadline_reason == "workload_timeout",
+                     checkpoint="not_started", elapsed_seconds=0.0)
+        if journal:
+            try:
+                journal("teardown_complete", facts)
+            except Exception as exc:
+                facts["journal_error"] = type(exc).__name__
+        return None, TimeoutError("execution deadline reached: " + deadline_reason), facts
     group = ({"process_group": 0} if managed and os.name == "posix"
              else {"start_new_session": os.name != "nt"})
     process = subprocess.Popen(command, cwd=cwd, env=environment, shell=False,
@@ -175,7 +184,7 @@ def _colabcola_run_workload(command, *, cwd, environment, deadline, timeout_seco
     def notify(phase):
         if journal:
             try:
-                journal(phase, dict(facts))
+                journal(phase, {**facts, **{c.name: c.facts() for c in channels}})
             except Exception as exc:
                 facts["journal_error"] = type(exc).__name__
 
