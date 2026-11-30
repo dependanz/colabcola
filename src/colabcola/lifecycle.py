@@ -200,6 +200,9 @@ def recover_progress(engine, attempt, *, force_catalog=False, terminal=False):
                 if sum(v["bytes"] for n, v in members.items() if fnmatch.fnmatchcase(n, rule["pattern"])) > rule["maximum_bytes"]:
                     raise LifecycleError("completed artifact snapshot exceeds declared output bound")
         root = recover(engine.store, latest, engine.directory / field / latest["sha256"], previous=previous)
+        if kind == "logs" and not terminal and engine.state["phase"] not in TERMINAL:
+            engine._record_workload_execution(attempt, _verified_execution_record(latest, root, engine.plan, attempt),
+                                              source="verified_logs")
         event = ("late_" if terminal else "") + ("logs_verified" if kind == "logs" else "completed_artifacts_verified")
         if not terminal and engine.state["phase"] not in TERMINAL and "missing_since" in attempt:
             attempt["last_progress_recovered_at"] = engine.clock()
@@ -219,9 +222,6 @@ def recover_progress(engine, attempt, *, force_catalog=False, terminal=False):
         # Persist the recovered snapshot, telemetry and warning transition together.
         engine.save(event, extra_event=extra_event,
                     **{field: {**latest, "local_directory": str(root)}})
-        if kind == "logs" and not terminal and engine.state["phase"] not in TERMINAL:
-            engine._record_workload_execution(attempt, _verified_execution_record(latest, root, engine.plan, attempt),
-                                              source="verified_logs")
 
 
 def recover_terminal_published(engine):
@@ -238,6 +238,8 @@ def recover_terminal_published(engine):
         final = finals[-1]
         root = recover(engine.store, final, engine.directory / "artifacts" / final["sha256"])
         verify_final(root, engine.plan["job_id"])
+        if engine.state.get("execution_diagnostics"):
+            engine.state["execution_diagnostics"]["final_artifacts_recovered"] = True
         engine.save("late_final_artifacts_verified", final={**final, "local_directory": str(root)})
     return engine.state
 
@@ -971,6 +973,7 @@ class Supervisor:
                 or heartbeat <= 0):
             observed.pop("heartbeat_at", None)
         observed["observed_at"] = self.clock()
+        observed = dict(observed)
         execution_record = workload_execution_record(observed.pop("workload_execution", None),
                                                      self.plan, attempt["number"])
         self.state["worker"] = observed
