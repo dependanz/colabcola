@@ -280,9 +280,16 @@ def _show_failed_output_recovery(report, plan, progress):
         if pending:
             progress.say("Outputs: classification covers current-attempt completed-output copies only; "
                          "declared logs and checkpoints are recovered separately.")
-    if report["completed_output_evidence"] in ("pending", "unconfirmed", "invalid") and plan.get("artifact_groups"):
-        progress.say("Outputs: the terminal completed-output head is unconfirmed; "
-                     "reconnect to the same workspace to check pending recovery.")
+    if plan.get("artifact_groups"):
+        evidence = report["completed_output_evidence"]
+        if evidence == "pending":
+            progress.say("Outputs: terminal completed-output recovery is pending; "
+                         "reconnect to the same workspace to retry without allocating.")
+        elif evidence == "unconfirmed":
+            progress.say("Outputs: no authoritative terminal completed-output receipt is available; "
+                         "unmatched versions remain unknown.")
+        elif evidence == "invalid":
+            progress.say("Outputs: terminal completed-output receipt is invalid; inspect saved evidence.")
     if report.get("other_attempt_completed_snapshot") is not None:
         progress.say("Outputs: the saved completed-output snapshot is from another attempt; "
                      "it does not establish recovery of this attempt's version.")
