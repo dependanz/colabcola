@@ -272,6 +272,15 @@ def _manifest_identity(directory, plan):
         if plan.get(key) != manifest.get(key):
             raise LifecycleError("prepared " + key + " differ from the frozen job")
     detail = {"job_id": plan["job_id"]}
+    if "finalization_reserve_seconds" in plan or "workload_timeout_seconds" in plan:
+        reserve = min(60, plan["max_seconds"] // 2)
+        if (type(plan.get("finalization_reserve_seconds")) is not int
+                or plan["finalization_reserve_seconds"] != reserve
+                or type(plan.get("workload_timeout_seconds")) is not int
+                or plan["workload_timeout_seconds"] != manifest["run"]["timeout_seconds"]):
+            raise LifecycleError("prepared execution budget differs from the frozen job")
+        detail.update(workload_timeout_seconds=plan["workload_timeout_seconds"],
+                      finalization_reserve_seconds=reserve)
     if manifest.get("private_inputs"):
         from .lifecycle_io import private_input_disk_requirements
         from .private_inputs import validate_plan_sources
