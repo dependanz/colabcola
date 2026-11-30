@@ -26,7 +26,8 @@ def _colabcola_inventory_result(state, files=(), limitations=()):
 def _colabcola_inventory_scan(root, declarations, deadline, *,
                               max_entries=_COLABCOLA_INVENTORY_ENTRIES,
                               max_files=_COLABCOLA_INVENTORY_FILES,
-                              hash_bytes=_COLABCOLA_INVENTORY_HASH_BYTES):
+                              hash_bytes=_COLABCOLA_INVENTORY_HASH_BYTES,
+                              root_identity=None):
     """Walk only matching prefixes; never recurse through links or reparse points."""
     files, limitations = [], set()
     entries = 0
@@ -205,7 +206,8 @@ def _colabcola_inventory_scan(root, declarations, deadline, *,
         states.add(parts)
     try:
         root_info = os.lstat(root)
-        if unsafe(root_info) or not stat.S_ISDIR(root_info.st_mode):
+        if (unsafe(root_info) or not stat.S_ISDIR(root_info.st_mode)
+                or (root_identity is not None and (root_info.st_dev, root_info.st_ino) != root_identity)):
             return _colabcola_inventory_result("unavailable", limitations={"unsafe_job_root"})
     except OSError:
         return _colabcola_inventory_result("unavailable", limitations={"job_root_unavailable"})
@@ -214,11 +216,11 @@ def _colabcola_inventory_scan(root, declarations, deadline, *,
     return _colabcola_inventory_result("partial" if limitations else "complete", files, limitations)
 
 
-def _colabcola_discarded_outputs(root, declarations, *, root_verified, lifecycle_deadline=None,
+def _colabcola_discarded_outputs(root, declarations, *, root_identity, lifecycle_deadline=None,
                                  execution_facts=None):
     if not declarations:
         return _colabcola_inventory_result("complete")
-    if not root_verified:
+    if root_identity is None:
         return _colabcola_inventory_result("unavailable", limitations={"job_root_not_verified"})
     allowance = _COLABCOLA_INVENTORY_SECONDS
     if lifecycle_deadline is not None:
@@ -230,7 +232,8 @@ def _colabcola_discarded_outputs(root, declarations, *, root_verified, lifecycle
 
     def collect():
         try:
-            result.append(_colabcola_inventory_scan(root, declarations, deadline))
+            result.append(_colabcola_inventory_scan(root, declarations, deadline,
+                                                    root_identity=root_identity))
         except Exception:
             # Inventory is advisory and cannot replace the primary failure.
             result.append(_colabcola_inventory_result("unavailable", limitations={"scan_failed"}))
