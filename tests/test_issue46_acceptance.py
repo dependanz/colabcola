@@ -214,7 +214,7 @@ if scenario != "silent":
     fields = Path("/proc", str(child.pid), "stat").read_text().rsplit(")", 1)[1].split()
     Path("child.tmp").write_text(json.dumps({"pid": child.pid, "start": int(fields[19])}))
     os.replace("child.tmp", "child.json")
-(out / "done.tmp").write_text(json.dumps({"done": True}))
+(out / "done.tmp").write_text(json.dumps({"state": "complete"}))
 os.replace(out / "done.tmp", out / "done.json")
 # The local acceptance observer confirms the completed output before permitting
 # the workload to print. No product state or timeout is modified.
@@ -244,7 +244,7 @@ class Issue46Acceptance(unittest.TestCase):
         mapping["outputs"] = [{"pattern": "outputs/**", "required": True, "maximum_bytes": 4096}]
         mapping["managed_recovery"] = {"checkpoint_pattern": "outputs/no-checkpoint*.json",
             "log_patterns": [], "artifact_groups": [{"marker": "outputs/stage1/done.json",
-                "files": ["features.bin"], "ready_when": {"done": True}}]}
+                "files": ["features.bin"], "ready_when": {"state": "complete"}}]}
         job = root / "work.colajob"
         atomic(job, mapping)
         helper = root / "helper.json"
