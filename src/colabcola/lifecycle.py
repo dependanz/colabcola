@@ -161,6 +161,16 @@ def _validate_completed_snapshot(snapshot, plan):
             raise LifecycleError("completed artifact snapshot exceeds declared output bound")
 
 
+def _completed_head_extends(previous, latest):
+    """An attempt's completed snapshots are cumulative, immutable versions."""
+    old, new = previous["commit"], latest["commit"]
+    if new["step"] < old["step"]:
+        return False
+    members = new["members"]
+    return all(name in members and all(members[name][k] == member[k] for k in ("bytes", "sha256"))
+               for name, member in old["members"].items())
+
+
 def recover_progress(engine, attempt, *, force_catalog=False, terminal=False, kinds=("logs", "artifacts")):
     """Recover current-attempt progress by exact ref or a fresh, scoped catalogue."""
     worker = engine.state.get("worker", {})
@@ -208,6 +218,11 @@ def recover_progress(engine, attempt, *, force_catalog=False, terminal=False, ki
             continue
         if kind == "artifacts":
             _validate_completed_snapshot(latest, engine.plan)
+            if snapshot_identity_valid(previous, engine.plan, attempt["number"], "artifacts"):
+                if latest["commit"]["step"] < previous_commit["step"]:
+                    continue  # A stale listing/receipt must not rewind protected files.
+                if not _completed_head_extends(previous, latest):
+                    raise LifecycleError("completed artifact head is not cumulative")
         root = recover(engine.store, latest, engine.directory / field / latest["sha256"], previous=previous)
         if kind == "logs" and not terminal and engine.state["phase"] not in TERMINAL:
             engine._record_workload_execution(attempt, _verified_execution_record(latest, root, engine.plan, attempt),
@@ -296,8 +311,8 @@ def _recover_final_completed_outputs(engine, attempt):
                     raise LifecycleError("terminal completed-output commit integrity mismatch")
                 _validate_completed_snapshot(latest, engine.plan)
                 if (snapshot_identity_valid(current, engine.plan, number, "artifacts")
-                        and current["commit"]["step"] > latest["commit"]["step"]):
-                    raise LifecycleError("terminal completed-output receipt is older than the verified head")
+                        and not _completed_head_extends(current, latest)):
+                    raise LifecycleError("terminal completed-output receipt conflicts with the verified cumulative head")
                 root = recover(engine.store, latest, engine.directory / "artifacts" / latest["sha256"])
                 engine.state["artifacts"] = {**latest, "local_directory": str(root)}
                 record["state"] = "verified"
