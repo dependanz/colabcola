@@ -217,6 +217,101 @@ class RuntimeStatusTests(unittest.TestCase):
         self.assertTrue(evidence["recent_verified_worker_progress"])
         self.assertEqual(evidence["last_host_memory"]["snapshot_sha256"], snap["sha256"])
 
+    def test_stale_receipt_does_not_hide_drive_progress_after_proxy_outage(self):
+        engine = self.monitored()
+        # Real worker log commits can share a checkpoint step. Catalogue creation
+        # order, not random IDs, establishes their order.
+        dates = {}
+        original_list = self.store.list
+        def ordered(kind):
+            return [{**item, "createdTime": dates.get(item["id"], "")}
+                    for item in original_list(kind)]
+        self.store.list = ordered
+
+        first = self.publish_telemetry(engine, telemetry(at=999, available=4))
+        dates[first["id"]] = "2026-11-30T00:00:00Z"
+        cached = dict(engine.state["worker"])
+        self.provider.observe = mock.Mock(return_value=cached)
+        engine.advance()
+        self.now = 1001
+        self.proxy_failure()
+        engine.advance()
+        self.assertTrue(engine.state["attempts"][0]["progress_catalog_pending"])
+        self.now = 1060
+        fresh = publish(self.store, self.identity, "logs",
+                        {TELEMETRY_MEMBER: json.dumps(telemetry(at=1060)).encode()}, attempt=1)
+        dates[fresh["id"]] = "2026-11-30T00:01:00Z"
+        # The actual worker is publishing, but its cached status reference never
+        # changes and no test directly edits the controller's worker state.
+        engine = self.reload()
+        engine.advance()
+        self.assertEqual(engine.state["worker"]["logs_commit"]["sha256"], first["sha256"])
+        self.assertEqual(engine.state["logs"]["sha256"], fresh["sha256"])
+        self.assertEqual(engine.state["attempts"][0]["host_memory"]["observed_at"], 1060)
+        self.assertNotIn("host_memory_alert", engine.state)
+        self.now = 1121
+        engine.advance()
+        self.assertEqual(engine.state["reason"], "runtime_status_unavailable")
+        self.assertTrue(engine.state["runtime_diagnostics"]["recent_verified_worker_progress"])
+        self.assertEqual(engine.state["runtime_diagnostics"]["suspected_cause"], "unknown")
+        self.assertEqual(engine.state["runtime_diagnostics"]["last_host_memory"]["snapshot_sha256"], fresh["sha256"])
+
+    def test_catalogue_mode_survives_stale_reconnection_and_listing_lag(self):
+        engine = self.monitored()
+        first = self.publish_telemetry(engine, telemetry(at=999))
+        cached = dict(engine.state["worker"])
+        self.provider.observe = mock.Mock(return_value=cached)
+        engine.advance()
+        self.now = 1001
+        self.proxy_failure()
+        engine.advance()
+        self.now = 1010
+        fresh = publish(self.store, self.identity, "logs",
+                        {TELEMETRY_MEMBER: json.dumps(telemetry(at=1010)).encode()},
+                        step=1, attempt=1)
+        engine.advance()
+        self.assertEqual(engine.state["logs"]["sha256"], fresh["sha256"])
+        original_list = self.store.list
+        def lagging(kind):
+            return [v for v in original_list(kind) if v["id"] != fresh["id"]]
+        self.provider.observe.side_effect = None
+        self.provider.observe.return_value = cached
+        self.store.list = lagging
+        engine = self.reload()
+        engine.advance()
+        self.assertNotIn("runtime_status", engine.state["attempts"][0])
+        self.assertTrue(engine.state["attempts"][0]["progress_catalog_pending"])
+        self.assertEqual(engine.state["logs"]["sha256"], fresh["sha256"])
+        engine.advance()
+        self.assertEqual(engine.state["logs"]["sha256"], fresh["sha256"])
+        self.assertEqual(engine.state["attempts"][0]["host_memory"]["observed_at"], 1010)
+        self.store.list = original_list
+        self.provider.observe.return_value = {**cached, "logs_commit":
+            {k: fresh[k] for k in ("id", "sha256", "bytes")}}
+        engine.advance()
+        self.assertNotIn("progress_catalog_pending", engine.state["attempts"][0])
+        self.assertEqual(engine.state["logs"]["sha256"], fresh["sha256"])
+        self.assertEqual(self.provider.releases, [])
+
+    def test_equal_step_missing_prior_head_can_advance_by_verified_telemetry(self):
+        engine = self.monitored()
+        first = self.publish_telemetry(engine, telemetry(at=999))
+        cached = dict(engine.state["worker"])
+        self.provider.observe = mock.Mock(return_value=cached)
+        engine.advance()
+        self.now = 1001
+        self.proxy_failure()
+        engine.advance()
+        self.now = 1010
+        fresh = publish(self.store, self.identity, "logs",
+                        {TELEMETRY_MEMBER: json.dumps(telemetry(at=1010)).encode()}, attempt=1)
+        original_list = self.store.list
+        self.store.list = lambda kind: [v for v in original_list(kind) if v["id"] != first["id"]]
+        engine.advance()
+        self.assertEqual(engine.state["logs"]["sha256"], fresh["sha256"])
+        self.assertEqual(engine.state["attempts"][0]["host_memory"]["observed_at"], 1010)
+        self.assertEqual(self.provider.releases, [])
+
     def test_verified_final_precedes_expiring_authorization(self):
         engine = self.monitored(expires=1120)
         snap = self.final_snapshot(1, 0)
