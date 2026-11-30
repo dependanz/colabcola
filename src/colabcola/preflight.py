@@ -272,6 +272,13 @@ def _manifest_identity(directory, plan):
         if plan.get(key) != manifest.get(key):
             raise LifecycleError("prepared " + key + " differ from the frozen job")
     detail = {"job_id": plan["job_id"]}
+    if "artifact_output_rules" in plan:
+        expected_rules = [{"pattern": item["pattern"], "maximum_bytes": item["maximum_bytes"]}
+                          for item in manifest["outputs"]]
+        if plan["artifact_output_rules"] != expected_rules:
+            raise LifecycleError("prepared output rules differ from the frozen job")
+        if plan.get("artifact_groups", []) != manifest.get("managed_recovery", {}).get("artifact_groups", []):
+            raise LifecycleError("prepared completed-output groups differ from the frozen job")
     if "finalization_reserve_seconds" in plan or "workload_timeout_seconds" in plan:
         reserve = min(60, plan["max_seconds"] // 2)
         if (type(plan.get("finalization_reserve_seconds")) is not int
