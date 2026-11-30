@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import uuid
 
-from .lifecycle_io import LifecycleError, atomic, digest, verified_inputs
+from .lifecycle_io import LifecycleError, RuntimeStatusUnavailable, atomic, digest, verified_inputs
 from ._version import __version__
 
 SCOPES = ["openid", "https://www.googleapis.com/auth/userinfo.email",
@@ -213,23 +213,31 @@ class GoogleProvider:
         from ._vendor.colab_cli.state import SessionState
         assignment = self.lookup(endpoint)
         if assignment is None:
-            raise LifecycleError("owned runtime is absent")
+            raise RuntimeStatusUnavailable("owned runtime is absent", signal="assignment_unavailable")
         info = assignment.runtime_proxy_info
         return SessionState(name="colabcola", endpoint=endpoint, token=info.token, url=info.url)
 
     def _contents(self, session, method, path, payload=None):
         import requests
         from urllib.parse import quote
-        response = requests.request(
-            method, session.url.rstrip("/") + "/api/contents/" + quote(path.strip("/"), safe="/"),
-            params={"authuser": "0", "colab-runtime-proxy-token": session.token,
-                    **({"content": "1"} if method == "GET" else {})},
-            headers={"X-Colab-Runtime-Proxy-Token": session.token},
-            json=payload, timeout=(10, 40))
+        try:
+            response = requests.request(
+                method, session.url.rstrip("/") + "/api/contents/" + quote(path.strip("/"), safe="/"),
+                params={"authuser": "0", "colab-runtime-proxy-token": session.token,
+                        **({"content": "1"} if method == "GET" else {})},
+                headers={"X-Colab-Runtime-Proxy-Token": session.token},
+                json=payload, timeout=(10, 40))
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            raise RuntimeStatusUnavailable("runtime transfer unavailable: " + type(exc).__name__) from None
         if response.status_code == 404:
             raise FileNotFoundError(path)
         if response.status_code >= 400:
-            raise LifecycleError(f"runtime transfer HTTP {response.status_code}")
+            code = response.status_code
+            if code in (408, 500, 502, 503, 504):
+                raise RuntimeStatusUnavailable(f"runtime transfer HTTP {code}")
+            if code in (401, 403, 429):
+                raise RuntimeStatusUnavailable(f"runtime transfer HTTP {code}", signal="runtime_access_unavailable")
+            raise LifecycleError(f"runtime transfer HTTP {code}")
         return response.json()
 
     def _upload(self, session, path, body):
@@ -286,11 +294,19 @@ class GoogleProvider:
 
     def _kernel(self, session, kernel_id=None):
         import requests
-        response = requests.get(session.url.rstrip("/") + "/api/kernels",
-            params={"colab-runtime-proxy-token": session.token},
-            headers={"X-Colab-Runtime-Proxy-Token": session.token},timeout=(10,40))
+        try:
+            response = requests.get(session.url.rstrip("/") + "/api/kernels",
+                params={"colab-runtime-proxy-token": session.token},
+                headers={"X-Colab-Runtime-Proxy-Token": session.token},timeout=(10,40))
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            raise RuntimeStatusUnavailable("runtime kernel listing unavailable: " + type(exc).__name__) from None
         if response.status_code >= 400:
-            raise LifecycleError(f"runtime kernel listing HTTP {response.status_code}")
+            code = response.status_code
+            if code in (408, 500, 502, 503, 504):
+                raise RuntimeStatusUnavailable(f"runtime kernel listing HTTP {code}")
+            if code in (401, 403, 429):
+                raise RuntimeStatusUnavailable(f"runtime kernel listing HTTP {code}", signal="runtime_access_unavailable")
+            raise LifecycleError(f"runtime kernel listing HTTP {code}")
         kernels = response.json()
         kernel = next((k for k in kernels if kernel_id is None or k["id"] == kernel_id), None)
         if kernel is None:
