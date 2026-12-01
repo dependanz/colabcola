@@ -146,7 +146,7 @@ class DriveStore:
         self.request = request or urllib.request.urlopen
         self.deadline = deadline
         self.kind_prefix = kind_prefix
-        if kind_prefix not in ("", "environment-cache-v1-", "private-asset-v1-"):
+        if kind_prefix not in ("", "environment-cache-v1-", "private-asset-v1-", "native-wheel-cache-v1-"):
             raise LifecycleError("invalid Drive storage namespace")
 
     def remaining(self):
@@ -207,16 +207,16 @@ class DriveStore:
         while True:
             params = {"q": query, "fields": "nextPageToken,incompleteSearch,files(id,name,size,appProperties,createdTime)",
                       "pageSize": 1000}
-            if self.kind_prefix == "private-asset-v1-":
-                # A private asset must not adopt a shared object, even if its
-                # appProperties and content digest match the requested identity.
+            if self.kind_prefix in ("private-asset-v1-", "native-wheel-cache-v1-"):
+                # Private assets and native-wheel indexes must not adopt shared
+                # objects, even if their metadata and content digests match.
                 params["fields"] = "nextPageToken,incompleteSearch,files(id,name,size,appProperties,createdTime,parents,ownedByMe,shared,trashed)"
             if page:
                 params["pageToken"] = page
             value = json.loads(self.api("GET", "drive/v3/files?" + urllib.parse.urlencode(params)))
-            if self.kind_prefix == "private-asset-v1-":
+            if self.kind_prefix in ("private-asset-v1-", "native-wheel-cache-v1-"):
                 for item in value.get("files", []):
-                    _private_asset_object_scope(self, item, kind)
+                    _private_asset_object_scope(self, item, kind, kind_prefix=self.kind_prefix)
             if value.get("incompleteSearch"):
                 raise LifecycleError("Drive listing incomplete")
             records.extend(value.get("files", []))
@@ -885,14 +885,14 @@ def _private_asset_remaining(deadline):
         raise TimeoutError("private asset transfer exceeded its deadline")
 
 
-def _private_asset_object_scope(store, item, kind):
+def _private_asset_object_scope(store, item, kind, *, kind_prefix=PRIVATE_ASSET_KIND_PREFIX):
     if not isinstance(item, dict):
         raise LifecycleError("invalid private asset catalog entry")
     props = item.get("appProperties")
     if (item.get("parents") != [store.parent] or item.get("ownedByMe") is not True
             or item.get("shared") is not False or item.get("trashed") is not False
             or not isinstance(props, dict) or props.get("cc_run") != store.run_id
-            or props.get("cc_kind") != PRIVATE_ASSET_KIND_PREFIX + kind):
+            or props.get("cc_kind") != kind_prefix + kind):
         raise LifecycleError("private asset object is not owned, unshared and in scope")
 
 
@@ -937,10 +937,10 @@ class PrivateAssetStorage:
             raise LifecycleError("private asset storage requires an owned, unshared, writable Drive folder")
 
     @staticmethod
-    def _catalog(store, kind, maximum):
+    def _catalog(store, kind, maximum, *, kind_prefix=PRIVATE_ASSET_KIND_PREFIX):
         refs = {}
         for item in store.list(kind):
-            _private_asset_object_scope(store, item, kind)
+            _private_asset_object_scope(store, item, kind, kind_prefix=kind_prefix)
             try:
                 ref = _private_asset_ref({"id": item["id"], "bytes": int(item["size"]),
                                           "sha256": item["appProperties"]["cc_sha"]}, maximum)
@@ -962,14 +962,14 @@ class PrivateAssetStorage:
         return body
 
     @staticmethod
-    def _check_reference(store, kind, ref):
+    def _check_reference(store, kind, ref, *, kind_prefix=PRIVATE_ASSET_KIND_PREFIX):
         # A plan-bound receipt can predate Drive search indexing. Verify the
         # exact object's metadata rather than interpreting catalogue lag as loss.
         fields = "id,size,appProperties,parents,ownedByMe,shared,trashed"
         try:
             item = json.loads(store.api("GET", "drive/v3/files/" + ref["id"] + "?" +
                                         urllib.parse.urlencode({"fields": fields})))
-            _private_asset_object_scope(store, item, kind)
+            _private_asset_object_scope(store, item, kind, kind_prefix=kind_prefix)
             if (item.get("id") != ref["id"] or int(item["size"]) != ref["bytes"]
                     or item["appProperties"]["cc_sha"] != ref["sha256"]):
                 raise LifecycleError("private asset reference identity differs")
@@ -1124,3 +1124,189 @@ class PrivateAssetStorage:
         finally:
             temporary.unlink(missing_ok=True)
         return {"state": "restored", "bytes": total, "sha256": check.hexdigest()}
+
+
+# Native wheel lookup is independent of the full-prefix cache. Wheel bytes use
+# the already verified content-addressed private asset protocol; only the small
+# build-key index has a new namespace. Do not mix the index with run snapshots.
+NATIVE_WHEEL_CACHE_KIND_PREFIX = "native-wheel-cache-v1-"
+NATIVE_WHEEL_CACHE_BYTES = 256 * 1024**2
+NATIVE_WHEEL_CACHE_INDEX_BYTES = 16 * 1024
+
+
+def native_wheel_cache_namespace(key):
+    import re
+    if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key):
+        raise LifecycleError("invalid native wheel build key")
+    return digest((NATIVE_WHEEL_CACHE_KIND_PREFIX + key).encode("ascii"))[:32]
+
+
+def native_wheel_identity(value):
+    import re
+    if not isinstance(value, dict) or set(value) != {"filename", "bytes", "sha256"}:
+        raise LifecycleError("invalid native wheel identity")
+    filename = value["filename"]
+    # This boundary validates only a safe basename and structural wheel name.
+    # Actual distribution/version/tags and archive contents must be checked
+    # independently against the named interpreter before installing anything.
+    if (not isinstance(filename, str) or len(filename) > 240
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*\.whl", filename)
+            or len(filename[:-4].split("-")) not in (5, 6)
+            or any(not part for part in filename[:-4].split("-"))):
+        raise LifecycleError("invalid native wheel filename")
+    if type(value["bytes"]) is not int or not 0 < value["bytes"] <= NATIVE_WHEEL_CACHE_BYTES:
+        raise LifecycleError("native wheel exceeds its byte bound")
+    return {"filename": filename, **private_asset_identity(value["bytes"], value["sha256"])}
+
+
+def _native_wheel_build_seconds(value):
+    import math
+    if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 86400:
+        raise LifecycleError("invalid native wheel build duration")
+    return value
+
+
+def _native_wheel_verify_source(source, wheel, deadline):
+    import stat
+    source = Path(source)
+    _private_asset_remaining(deadline)
+    if source.name != wheel["filename"] or source.is_symlink() or not source.is_file():
+        raise LifecycleError("native wheel source must be a matching regular file")
+    with os.fdopen(os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) |
+                          getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)), "rb") as stream:
+        initial = os.fstat(stream.fileno())
+        if not stat.S_ISREG(initial.st_mode) or initial.st_size != wheel["bytes"]:
+            raise LifecycleError("native wheel source size or type differs")
+        remaining = wheel["bytes"]
+        check = hashlib.sha256()
+        while remaining:
+            _private_asset_remaining(deadline)
+            block = stream.read(min(remaining, CHUNK_BYTES))
+            if not block:
+                raise LifecycleError("native wheel source truncated")
+            remaining -= len(block)
+            check.update(block)
+        final = os.fstat(stream.fileno())
+        if (stream.read(1) or check.hexdigest() != wheel["sha256"]
+                or final.st_size != initial.st_size or final.st_mtime_ns != initial.st_mtime_ns
+                or final.st_ctime_ns != initial.st_ctime_ns):
+            raise LifecycleError("native wheel source differs from verified identity")
+    _private_asset_remaining(deadline)
+
+
+class NativeWheelCacheStorage:
+    """Private build-key index and content-addressed wheel payload transport.
+
+    No build or install occurs here. The caller computes a compatibility-bound
+    key and verifies wheel format, interpreter tags and ABI before installation.
+    All operations use the same explicit owned, unshared parent and lease.
+    """
+
+    def __init__(self, parent, token, *, store_factory=DriveStore):
+        self.parent, self.token, self.store_factory = parent, token, store_factory
+        self.assets = PrivateAssetStorage(parent, token, store_factory=store_factory)
+
+    def _store(self, key, deadline):
+        _private_asset_remaining(deadline)
+        store = self.store_factory(self.parent, native_wheel_cache_namespace(key), self.token,
+                                   deadline=deadline, kind_prefix=NATIVE_WHEEL_CACHE_KIND_PREFIX)
+        PrivateAssetStorage._check_parent(store)
+        return store
+
+    @staticmethod
+    def _asset_identity(wheel):
+        return {name: wheel[name] for name in ("bytes", "sha256")}
+
+    def _index(self, store, key, reference=None):
+        if reference is None:
+            rows = PrivateAssetStorage._catalog(store, "commit", NATIVE_WHEEL_CACHE_INDEX_BYTES,
+                                                kind_prefix=NATIVE_WHEEL_CACHE_KIND_PREFIX)
+            if not rows:
+                return None
+            reference, _ = max(rows.values(), key=lambda row: (row[1], row[0]["id"]))
+        reference = _private_asset_ref(reference, NATIVE_WHEEL_CACHE_INDEX_BYTES)
+        # Recheck the exact object, including when a new commit has not yet
+        # appeared in the eventually consistent catalogue.
+        PrivateAssetStorage._check_reference(store, "commit", reference,
+                                             kind_prefix=NATIVE_WHEEL_CACHE_KIND_PREFIX)
+        try:
+            commit = json.loads(PrivateAssetStorage._read(store, reference))
+        except (ValueError, RecursionError) as exc:
+            raise LifecycleError("invalid native wheel index document") from exc
+        if (not isinstance(commit, dict)
+                or set(commit) != {"schema", "kind", "run_id", "key", "wheel", "asset_reference", "build_seconds"}
+                or type(commit["schema"]) is not int or commit["schema"] != 1
+                or commit["kind"] != "native-wheel-cache-v1" or commit["run_id"] != store.run_id
+                or commit["key"] != key):
+            raise LifecycleError("native wheel index identity mismatch")
+        native_wheel_identity(commit["wheel"])
+        _private_asset_ref(commit["asset_reference"], PRIVATE_ASSET_COMMIT_BYTES)
+        _native_wheel_build_seconds(commit["build_seconds"])
+        return {"reference": reference, "commit": commit}
+
+    def inspect(self, key, deadline):
+        """Return scoped index/asset metadata, not evidence of downloaded bytes."""
+        row = self._index(self._store(key, deadline), key)
+        if row is not None:
+            commit = row["commit"]
+            self.assets.inspect(self._asset_identity(commit["wheel"]), deadline,
+                                reference=commit["asset_reference"])
+        return row
+
+    def restore(self, key, directory, deadline):
+        """Restore verified wheel bytes under a new name in an owned directory."""
+        directory = Path(directory)
+        if not directory.is_dir() or directory.is_symlink():
+            raise LifecycleError("native wheel restoration requires a real directory")
+        row = self._index(self._store(key, deadline), key)
+        if row is None:
+            return None
+        commit = row["commit"]
+        wheel = commit["wheel"]
+        result = self.assets.restore(self._asset_identity(wheel), directory / wheel["filename"],
+                                     deadline, reference=commit["asset_reference"])
+        if result != {"state": "restored", **self._asset_identity(wheel)}:
+            raise LifecycleError("native wheel restoration identity differs")
+        return {"state": "restored", **row}
+
+    def publish(self, key, source, wheel, build_seconds, deadline):
+        """Verify source, commit exact payload, then publish the small index last."""
+        import tempfile
+        wheel = native_wheel_identity(wheel)
+        _native_wheel_build_seconds(build_seconds)
+        _native_wheel_verify_source(source, wheel, deadline)
+        store = self._store(key, deadline)
+        existing = self._index(store, key)
+        identity = self._asset_identity(wheel)
+        if existing is not None:
+            commit = existing["commit"]
+            if commit["wheel"] != wheel:
+                raise LifecycleError("native wheel build key already indexes a different artifact")
+            self.assets.inspect(identity, deadline, reference=commit["asset_reference"])
+            return {"state": "already_published", "confirmed_uploaded_bytes": 0, **existing}
+        asset = self.assets.ensure(source, identity, deadline)
+        if asset["state"] == "reused":
+            # A reused asset's catalogue is not proof that its content remains
+            # readable. Verify the complete existing bytes before indexing it.
+            with tempfile.TemporaryDirectory(prefix=".native-wheel-check-", dir=Path(source).parent) as tmp:
+                self.assets.restore(identity, Path(tmp) / wheel["filename"], deadline,
+                                    reference=asset["reference"])
+        elif asset["state"] != "published":
+            raise LifecycleError("native wheel asset publication was not verified")
+        commit = {"schema": 1, "kind": "native-wheel-cache-v1", "run_id": store.run_id,
+                  "key": key, "wheel": wheel, "asset_reference": asset["reference"],
+                  "build_seconds": build_seconds}
+        body = encoded(commit)
+        _private_asset_remaining(deadline)
+        if len(body) > NATIVE_WHEEL_CACHE_INDEX_BYTES:
+            raise LifecycleError("native wheel index exceeds its bound")
+        PrivateAssetStorage._check_parent(store)
+        reference = _private_asset_ref(store.put("commit", "native-wheel-" + key + ".json", body),
+                                       NATIVE_WHEEL_CACHE_INDEX_BYTES)
+        if reference["bytes"] != len(body) or reference["sha256"] != digest(body):
+            raise LifecycleError("native wheel index publication mismatch")
+        verified = self._index(store, key, reference)
+        if verified["commit"] != commit:
+            raise LifecycleError("published native wheel index differs")
+        return {"state": "published", "confirmed_uploaded_bytes": asset["confirmed_uploaded_bytes"],
+                **verified}
