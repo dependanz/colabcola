@@ -3,6 +3,7 @@ import fnmatch
 import hashlib
 import os
 import stat
+import sys
 import threading
 import time
 
@@ -23,6 +24,23 @@ def _colabcola_inventory_result(state, files=(), limitations=()):
             "files": files, "limitations": sorted(set(limitations))}
 
 
+def _colabcola_inventory_mount_id(fd):
+    """Linux mount identity of an open descriptor, not the inode's device ID."""
+    try:
+        with open("/proc/self/fdinfo/" + str(fd), "rb") as stream:
+            data = stream.read(4097)
+        if len(data) <= 4096:
+            for line in data.splitlines():
+                key, sep, value = line.partition(b":")
+                if key == b"mnt_id" and sep and value.strip().isdigit():
+                    number = int(value.strip())
+                    if number > 0:
+                        return number
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def _colabcola_inventory_scan(root, declarations, deadline, *,
                               max_entries=_COLABCOLA_INVENTORY_ENTRIES,
                               max_files=_COLABCOLA_INVENTORY_FILES,
@@ -35,10 +53,36 @@ def _colabcola_inventory_scan(root, declarations, deadline, *,
     fd_mode = (os.scandir in os.supports_fd and os.open in os.supports_dir_fd
                and os.stat in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
                and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NONBLOCK"))
+    mount_mode = fd_mode and sys.platform.startswith("linux") and hasattr(os, "O_PATH")
+    root_mount = None
 
-    def unsafe(info):
-        return (stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0)
-                & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)))
+    def unsafe_reason(info):
+        if stat.S_ISLNK(info.st_mode):
+            return "symlink_entry"
+        if getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+            return "reparse_point_entry"
+        return None
+
+    def reject(reason):
+        # Retain the historical aggregate code as well as a specific reason.
+        limitations.update(("unsafe_entry", reason))
+
+    def same_boundary(fd, info):
+        if mount_mode:
+            mount = _colabcola_inventory_mount_id(fd)
+            if mount is None or root_mount is None:
+                reject("mount_identity_unavailable")
+                return False
+            if mount != root_mount:
+                reject("mount_boundary")
+                return False
+            # Overlayfs can expose differing st_dev for non-directory inodes
+            # on the SAME mount. Device/inode still bind each object's identity.
+            return True
+        if info.st_dev != root_info.st_dev:
+            reject("device_boundary")
+            return False
+        return True
 
     def identity(info):
         return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
@@ -75,7 +119,7 @@ def _colabcola_inventory_scan(root, declarations, deadline, *,
         # matched as the prefix of a pattern such as 'regular-file/**'.
         return expand(matched), file_match
 
-    def content_hash(parent_fd, name, info):
+    def content_hash(parent_fd, name, info, pinned=None):
         nonlocal budget
         if not fd_mode:
             return None, "unavailable"
@@ -87,11 +131,18 @@ def _colabcola_inventory_scan(root, declarations, deadline, *,
             return None, "deadline"
         fd = None
         try:
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+            # On Linux, reopen only the already-pinned, verified regular file;
+            # a pathname race cannot substitute a device or FIFO at this point.
+            if pinned is not None:
+                fd = os.open("/proc/self/fd/" + str(pinned), os.O_RDONLY | os.O_NONBLOCK)
+            else:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
             before = os.fstat(fd)
-            if not stat.S_ISREG(before.st_mode) or identity(before) != identity(info):
+            if unsafe_reason(before) or not stat.S_ISREG(before.st_mode) or identity(before) != identity(info):
                 limitations.add("file_changed")
                 return None, "changed"
+            if not same_boundary(fd, before):
+                return None, "error"
             hasher = hashlib.sha256()
             remaining = info.st_size
             while remaining:
@@ -117,7 +168,7 @@ def _colabcola_inventory_scan(root, declarations, deadline, *,
                 os.close(fd)
 
     def walk(directory, prefix, states, parent_fd, name, expected, depth):
-        nonlocal entries
+        nonlocal entries, root_mount
         if expired():
             return
         if depth > _COLABCOLA_INVENTORY_DEPTH:
@@ -131,9 +182,12 @@ def _colabcola_inventory_scan(root, declarations, deadline, *,
                 before = os.fstat(handle)
             else:
                 before = os.lstat(directory)
-            if (unsafe(before) or not stat.S_ISDIR(before.st_mode)
-                    or before.st_dev != root_info.st_dev or identity(before) != identity(expected)):
+            if unsafe_reason(before) or not stat.S_ISDIR(before.st_mode) or identity(before) != identity(expected):
                 limitations.add("directory_changed_or_unsafe")
+                return
+            if mount_mode and depth == 0:
+                root_mount = _colabcola_inventory_mount_id(handle)
+            if not same_boundary(handle, before):
                 return
             with os.scandir(handle if fd_mode else directory) as children:
                 for entry in children:
@@ -157,8 +211,11 @@ def _colabcola_inventory_scan(root, declarations, deadline, *,
                     except OSError:
                         limitations.add("entry_unreadable_or_changed")
                         continue
-                    if unsafe(info) or info.st_dev != root_info.st_dev:
-                        limitations.add("unsafe_entry")
+                    reason = unsafe_reason(info)
+                    if reason:
+                        reject(reason)
+                        continue
+                    if not mount_mode and not same_boundary(None, info):
                         continue
                     if stat.S_ISDIR(info.st_mode):
                         deeper = {parts for parts in following if parts}
@@ -166,14 +223,31 @@ def _colabcola_inventory_scan(root, declarations, deadline, *,
                             walk(directory / entry.name, relative + "/", deeper, handle, entry.name, info, depth + 1)
                     elif file_match:
                         if not stat.S_ISREG(info.st_mode):
-                            limitations.add("unsafe_entry")
+                            reject("nonregular_entry")
                             continue
                         if len(files) >= max_files:
                             limitations.add("file_limit")
                             break
-                        sha, status = content_hash(handle, entry.name, info)
-                        files.append({"path": relative, "size": info.st_size,
-                                      "sha256": sha, "hash_status": status})
+                        pinned = None
+                        try:
+                            if mount_mode:
+                                # O_PATH does not open the object for reading, including
+                                # when a malicious replacement has become a special file.
+                                pinned = os.open(entry.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=handle)
+                                actual = os.fstat(pinned)
+                                if unsafe_reason(actual) or not stat.S_ISREG(actual.st_mode) or identity(actual) != identity(info):
+                                    limitations.add("file_changed")
+                                    continue
+                                if not same_boundary(pinned, actual):
+                                    continue
+                            sha, status = content_hash(handle, entry.name, info, pinned)
+                            files.append({"path": relative, "size": info.st_size,
+                                          "sha256": sha, "hash_status": status})
+                        except OSError:
+                            limitations.add("entry_unreadable_or_changed")
+                        finally:
+                            if pinned is not None:
+                                os.close(pinned)
                     if "entry_limit" in limitations or "file_limit" in limitations:
                         break
             current = (os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
@@ -206,7 +280,7 @@ def _colabcola_inventory_scan(root, declarations, deadline, *,
         states.add(parts)
     try:
         root_info = os.lstat(root)
-        if (unsafe(root_info) or not stat.S_ISDIR(root_info.st_mode)
+        if (unsafe_reason(root_info) or not stat.S_ISDIR(root_info.st_mode)
                 or (root_identity is not None and (root_info.st_dev, root_info.st_ino) != root_identity)):
             return _colabcola_inventory_result("unavailable", limitations={"unsafe_job_root"})
     except OSError:
