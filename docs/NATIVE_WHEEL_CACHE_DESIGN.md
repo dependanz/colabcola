@@ -1,0 +1,157 @@
+# Selective native-wheel cache design (#51)
+
+Status: M0 design / M1 storage implementation. Not yet enabled in recipes.
+Baseline: dev 9b675d28ba2b58d4ba0da5de048272ea720c32b8, integrated acceptance
+PR #56. Keep the original G1, G2 and G4 evidence intact.
+
+## Evidence and objective
+
+The full PyTorch 2.7.1+cu128 / CUDA 12.8 T4 pipeline functionally passed in
+three independent managed allocations. G1 uncached train setup was 276.71 s,
+including 204.20 s for PyTorch/dependencies and 41.64 s for the local native
+package. G2 built in 257.71 s but spent 207.71 s constructing a gzip prefix
+archive that exceeded the 4 GiB compressed bound before upload; no usable
+cache was published. G3 was not launched. G4 uncached train setup was
+239.32 s, including 41.34 s for the native package. All three separately built
+native wheels were about 132 KiB. Their hashes differ: neither equal package
+version nor numerical equivalence implies byte identity across builds.
+
+Preserve the selected expensive wheel independently of the prefix. The initial
+goal is to skip that package's rebuild, not to eliminate framework installation.
+Require a measured positive amortized benefit on a selected realistic expensive
+native-build workload before claiming performance acceptance. G1/G2/G4 are
+historical controls, not matched repetitions on a new implementation.
+
+## M1: storage contract
+
+Use a distinct private Drive index namespace, native-wheel-cache-v1-, derived
+from a canonical 256-bit build key. An index commit binds that complete key to
+one safe wheel basename, exact size and SHA-256, the exact content-addressed
+private-asset commit reference and the measured cold wheel build duration.
+Reuse PrivateAssetStorage for the wheel bytes (the existing immutable private
+asset protocol, not the full-environment archive protocol). There is no shared
+global catalogue, cross-account lookup, public URL, or permission change.
+Identical wheel bytes may be deduplicated within the selected owned, unshared
+Drive parent through that existing asset protocol. Index and payload namespaces
+are separate. Verify the parent and every index object/reference's ownership,
+unshared state, exact parent, kind and namespace. Independently verify the
+content-addressed asset identity and its complete bytes before installation.
+
+Limit each wheel to 256 MiB, each index to 16 KiB, and reuse 8 MiB chunks with
+hash readback and commit-last publication. Transfer deadlines are absolute and
+finite. Source verification is bounded and descriptor-based; reject symlinks,
+nonregular files, changed bytes and invalid basenames. Restore into a caller-owned
+temporary directory with a new filename and no overwrite. The storage layer
+does not parse/execute wheel contents or establish ABI compatibility; M2 must
+verify those before any install.
+
+A missing index is a miss; corruption or out-of-scope metadata is an error,
+not a hit. The runtime may cold-build on these pre-install failures. Do not
+repair a corrupted remote commit in place or delete an unrelated object.
+Publication after an already existing identical index may report reuse; do
+not claim new verified upload bytes. A different artifact observed for an
+existing build key is a publication conflict, not proof that either native
+binary is interchangeable. Two racing equivalent-key publishers may still
+create independent valid immutable indexes; select a deterministic newest
+index and verify its referenced asset. Failed publication may leave orphaned
+immutable content-addressed chunks/asset commits, never a success claim or
+automatic deletion. Drive metadata/hash verification is integrity/scope
+checking within the authorized account, not a signed software publisher trust
+system.
+
+## M2: explicit recipe and build integration (planned)
+
+Proposed per-environment syntax, subject to tests:
+
+```toml
+[environments.train]
+python = "3.12"
+cuda = "12.8"
+
+[environments.train.pip]
+packages = ["torch==2.7.1+cu128"]
+no_build_isolation = true
+cached_builds = ["./native"]
+```
+
+A short ordered list of explicitly selected packaged local source directories,
+not index requirements, mutable Git refs, implicit pip caches, or arbitrary
+workload-produced wheels. Provision ordinary conda/pip dependencies and declared
+embedded wheels first. Require build prerequisites to be declared in that same
+environment. Remove the selected source from ordinary pip packages/requirements
+(the same source must not be installed twice); validate this at packaging.
+Use a fresh owned wheel-build directory, invoke pip wheel with no dependency
+resolution/no build isolation, require one matching bounded wheel, and use
+verified offline pip install with no dependencies. Preserve order if multiple
+builds depend on earlier builds. No source build for a verified compatible hit.
+Check pip and the resolved environment after install. If verification fails
+before installation, fall back to ordinary cold build when time permits.
+If installation has begun and fails, fail environment setup rather than execute
+a possibly partially modified prefix; a safe full-prefix rebuild would be a
+separate recovery feature. Successful cold installation is not invalidated by
+optional publication failure.
+
+Initially disallow combining cached_builds with whole-prefix cache=true in the
+same environment; different environments can opt into different strategies.
+Cache remains opt-in and existing jobs retain their behavior. Keep standalone
+notebook/no managed storage behavior explicit: build locally, no Drive discovery.
+No token or storage capability enters the build/workload subprocess.
+
+The key must conservatively bind full frozen job identity (including local
+sources and private inputs), declared build path, manager and cache implementation
+identity, actual runtime image/host package/CPU/GPU/driver fingerprint, resolved
+Python version and SOABI, toolchain/CUDA identity, exact target GPU architecture,
+resolved build dependency evidence including relevant framework ABI facts and
+earlier selected wheel identities. Do not infer CPU ISA or CUDA compatibility
+from wheel tags alone. Exact CPU matching in v1; no portability projection.
+Normalize evidence that contains runtime-specific absolute paths only where the
+same semantic identity can be proven, or retain the paths conservatively.
+Require same stable build/install prefix or an explicitly documented relocatable
+wheel contract; same-job prefix is sufficient for the initial repeated-job use
+case. Missing compatibility evidence bypasses caching, not validation. Validate
+filename tags against the actual target interpreter and inspect the archive with
+strict path/entry/expanded-size bounds and no special/link members. Verify the
+exact stored wheel bytes before installation; verify actual installed native
+library and computation in acceptance. No promise that arbitrary build scripts
+are hermetic or that every package/version constitutes a complete ABI identity.
+Do not claim reuse across source/job changes until a narrower build-input contract
+is designed and proved.
+
+## M3: prefix economics and measurement (planned)
+
+Do not raise the 4 GiB compressed/12 GiB expanded/200,000-entry bounds or 300 s
+optional-operation cap just to make G2 pass. Measure archive creation, transfer
+and remote verification, download, extraction and validation separately.
+An early bounded metadata walk can reject provably impossible expanded-size or
+entry counts; estimating compressed size or throughput is not proof. Design an
+explicit conservative opt-in admission/cost policy with bounded sampling and
+clear skipped/unknown states, preserving hard limits and normal fallback.
+Never spend the remaining workload/finalization reserve on an optional cache.
+For a compatible cold/warm pair report cold build B, additional publication P,
+warm retrieval/install R, signed savings B-R and the smallest integer n with
+n(B-R)>P if B>R. Compare to a matched uncached control too; do not treat cold
+publication versus warm elapsed as evidence of savings. Record allocation time
+and private-data transfer separately, including repetitions/variance.
+
+Parallel chunk transfers, codecs and broader cross-job deduplication are
+investigations, not preselected optimizations. Do not trade verification or
+privacy for throughput. Scope independent workload-time wheel publication and
+a general build-once command separately from the initial provisioning contract.
+
+## M4/M5: acceptance
+
+- Local actual subprocess build/install and protocol tests: hit with exact
+  wheel bytes, no native rebuild, source/ABI/CPU/GPU/implementation invalidation,
+  corrupt or unavailable data fallback, malicious references, interrupted
+  publication, deadline and size bounds, standalone bypass, unchanged legacy
+  recipes, owned release and no credential leakage. Ubuntu/Windows CI.
+- Bounded CPU acceptance, then separate fresh T4 allocations for matched
+  uncached control, cold wheel build/publish, and warm wheel restore/install.
+  Require actual resolved compatibility, identical cold/warm wheel digest and
+  installed library, exact numerical output, verified recovery and release.
+  No speculative warm run after failed publication; no automatic retries to
+  obtain a matching host. Include a representative expensive native extension
+  and matched repetitions before claiming positive amortized savings.
+- Revisit G3's original full-prefix objective explicitly: do not relabel a
+  selective-wheel hit as a full-prefix hit. Keep #39 and #51 open until the
+  accepted release scope and benchmark are established.
