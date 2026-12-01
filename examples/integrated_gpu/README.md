@@ -43,7 +43,15 @@ python examples/integrated_gpu/suite.py run --suite "$HOME/gpu-acceptance-new" -
 Inspect the G1 report before starting G2. Use the same suite and interpreter,
 changing only the case argument to G2, G3, then G4. Each invocation prepares,
 preflights and launches only that case. Existing case workspaces are refused
-rather than reset. Do not start another allocation after a failure without
+rather than reset. If standalone preflight refuses admission before launch,
+inspect its saved report and resolve the cause. Then explicitly use the same
+case with `--resume-prepared`: the runner requires the original prepared plan,
+zero attempts, no deadline or launch evidence, and a matching prior CLI receipt.
+It reruns preflight without repackaging. Inspect active assignments in Colab;
+release only sessions you know are no longer needed. An intentional concurrent
+session may be explicitly allowed with `--allow-active-assignment ENDPOINT`
+(repeat for each known endpoint); this is passed to both preflights and never
+automatically inferred. Do not start another allocation after a failure without
 reviewing the evidence. G3 is blocked unless G2 functionally passed and
 published a cold cache. If G2 did not publish or G3 cannot find a compatible
 hit, retain the actual outcome and decide the release/cache scope; G4 is still
