@@ -20,18 +20,18 @@ from colabcola import runtime
 from test_notebook import notebook_job
 
 
-# Issue #44: M1 intentionally adds bounded failed-output inventory
-# and original extracted-root identity to the generated notebook sources.
+# Issue #44: bounded failed-output inventory and M4 mount-identity correction
+# intentionally change generated notebook sources.
 # Keep exact fingerprints for every transport/isolation/input combination.
 _LEGACY_SOURCE_HASHES = {
-    (False, False, False): "a59fdb11c2c2e2f1d6d575f639c4cf117e819b12510f8f62d18ab3b0eb8c0ad1",
-    (False, False, True): "bd305607e25a7a16b645592d1f874f20bb74e6816e1e14aef8cb69aa1381d4a7",
-    (False, True, False): "ecf7b0368a7e12995867f1dd15a31f96b21714ac5b280e7ea41245f4a24717d7",
-    (False, True, True): "038b35936f9f9c8ccf0f7f839e01adba1735cc9580c19d8316b8e1a9d7a0912e",
-    (True, False, False): "6a858829ee87f8f323ad6edb2454cd73b511aca1c1754b47467977cac848162c",
-    (True, False, True): "cdb40762c39621518b9d14964af229eb338901b54240addc64bc169ae9342dec",
-    (True, True, False): "dd3e3f64e4ac2d9ff6b3b3925da1f05676f3b17514699e5a1bfb14c67a9528bd",
-    (True, True, True): "97d72fc69d2f0a12a97a39ca8dc5e97c6811ac381acb4e6b9a5ed008b21ab1ea",
+    (False, False, False): "34277f4bc6a69e890e138190bf51ed8f5a5432f567289db60c51c290485342ba",
+    (False, False, True): "3ac30fe73a5557979da429ca30be9ca78ef77f29678762f1f4ab8cee160d322f",
+    (False, True, False): "47075ae244549d6f7f5c95000945f3ed4d395a5be6de427555f999f1c34c47a1",
+    (False, True, True): "9020e83ead47b80635dad148188f84a803977529a7a4f561d89ab430976bd264",
+    (True, False, False): "63f5202bd251f1ad0821a7f73048dc257b245d35d7547863b48df87a63b4a867",
+    (True, False, True): "1c78629191669836f0e9e6e35fcd44bae54ad65b912902d26a440a541df42d69",
+    (True, True, False): "447f3cebf5eaf4e82c97795c82324ed42692681924f473882fafadd9fe47c4db",
+    (True, True, True): "b8b455badc85f7e8ee534b7ba36349d24b0e9d913a8317bdc492bfb5b56bb3d6",
 }
 
 
