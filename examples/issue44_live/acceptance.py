@@ -71,7 +71,18 @@ def verify(workspace, journal, plan, state, cli):
     def admission():
         ref = state["preflight"]
         report = load(ref["path"])
-        return (ref["state"] == report["state"] == "passed"
+        standalone_ref = load(workspace / "m4-launch-intent.json")["standalone_preflight"]
+        standalone = load(standalone_ref["path"])
+        common = [item["name"] for item in report["checks"]]
+        separate = [item["name"] for item in standalone["checks"]]
+        return (standalone_ref["state"] == standalone["state"] == "passed"
+                and digest(encoded(standalone)) == standalone_ref["sha256"]
+                and all(standalone[key] == report[key] for key in ("job_id", "run_id", "plan_sha256",
+                                                                  "controller_version", "platform", "hardware_policy"))
+                and standalone["allocation_performed"] is False and standalone["upload_performed"] is False
+                and all(item["state"] == "passed" for item in standalone["checks"])
+                and separate == common + ["client_cleanup"]
+                and ref["state"] == report["state"] == "passed"
                 and digest(encoded(report)) == ref["sha256"]
                 and report["job_id"] == plan["job_id"] and report["run_id"] == plan["run_id"]
                 and report["plan_sha256"] == digest(encoded(plan))
@@ -154,6 +165,26 @@ def verify(workspace, journal, plan, state, cli):
                 and result.get("execution", {}).get("timeout_fired") is False)
     check("real_stage_order_nonzero_exit_and_stage3_not_run", logs)
 
+    def filesystem():
+        text = read_regular(saved["final"], "runtime/stdout.log", 8 * 1024 * 1024).decode("utf-8")
+        lines = [line.removeprefix("M4_FILESYSTEM ") for line in text.splitlines()
+                 if line.startswith("M4_FILESYSTEM ")]
+        if len(lines) != 1:
+            return False
+        evidence = json.loads(lines[0])
+        saved["filesystem"] = evidence
+        directories = {".", "outputs", "outputs/stage1", "outputs/stage2"}
+        if set(evidence) != directories | set(EXPECTED):
+            return False
+        mount = evidence["."]["mount_id"]
+        return (type(mount) is int and mount > 0
+                and all(row.get("mount_id") == mount and row.get("symlink") is False
+                        and row.get("descriptor_identity_matches") is True
+                        and row.get("directory") is (path in directories)
+                        and row.get("regular") is (path in EXPECTED)
+                        for path, row in evidence.items()))
+    check("actual_filesystem_mount_and_descriptor_evidence", filesystem)
+
     def inventory():
         value = saved["result"]["discarded_outputs"]
         expected_rows = [{"path": path, "size": len(body), "sha256": digest(body),
@@ -220,6 +251,7 @@ def verify(workspace, journal, plan, state, cli):
               "final_artifacts_status": summary.get("final_artifacts_status"),
               "completed_outputs_status": summary.get("completed_outputs_status"),
               "output_recovery": summary.get("output_recovery"),
+              "filesystem_evidence": saved.get("filesystem"),
               "completed_verified_before_final": ("completed_artifacts_verified" in names
                   and "final_artifacts_verified" in names
                   and names.index("completed_artifacts_verified") < names.index("final_artifacts_verified")),
@@ -259,7 +291,8 @@ def main():
                 "fresh preflighted workspace required; use --verify-only for existing evidence")
         # Exclusive create: a second wrapper cannot start another attempt here.
         with intent.open("x", encoding="utf-8") as stream:
-            json.dump({"run_id": plan["run_id"], "plan_sha256": digest(encoded(plan)), "at": time.time()}, stream)
+            json.dump({"run_id": plan["run_id"], "plan_sha256": digest(encoded(plan)),
+                       "standalone_preflight": state["preflight"], "at": time.time()}, stream)
         capture = io.StringIO()
         with contextlib.redirect_stdout(capture):
             code = cli_main(["run", "--profile", args.profile, "--colaml", str(RECIPE),
