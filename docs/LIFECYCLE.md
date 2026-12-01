@@ -338,13 +338,27 @@ not an atomic filesystem snapshot or proof that an output is valid.
 
 Discovery uses the declared glob patterns with recursive and explicit-hidden
 path matching; overlapping matches are counted once. It does not follow
-symbolic links or reparse points, cross devices, inventory an unverified or
-replaced extraction root, or read special files. On platforms with descriptor-
-relative no-follow operations it can hash stable regular files, up to 16 MiB
-of content total; hard-linked files are metadata-only. Other platforms
-retain metadata without reading content. A missing digest means content
-identity is unknown, even if filename and size agree. The result explains
-hash omissions with `hash_status`. No additional files are uploaded.
+symbolic links or reparse points, inventory an unverified or replaced
+extraction root, or read special files. On Linux with descriptor-relative
+no-follow operations and `O_PATH`, it verifies the opened descriptor's
+mount identity using bounded `/proc/self/fdinfo` reads, rejects other mounts
+(including same-device bind mounts), and pins each regular file before
+opening it for content hashing. A regular inode's device number may differ
+from its parent directory on OverlayFS even though both belong to the same
+mount. The scanner therefore compares mount IDs for traversal safety, while
+retaining each object's device/inode and metadata identity checks. If mount
+identity cannot be obtained in this mode, the entry is not inventoried.
+Other platforms retain the conservative same-device check. Specific rejection
+codes distinguish symlink, reparse point, nonregular entry, mount boundary,
+unavailable mount identity, and device boundary; the aggregate `unsafe_entry`
+code remains compatible with earlier inventory records.
+
+On platforms with descriptor-relative no-follow operations it can hash
+stable regular files, up to 16 MiB of content total; hard-linked files are
+metadata-only. Other platforms retain metadata without reading content.
+A missing digest means content identity is unknown, even if filename and
+size agree. The result explains hash omissions with `hash_status`. No
+additional files are uploaded.
 
 Inventory discovery is limited to 16,384 directory entries, 1,024 reported
 files, 128 patterns, 32 directory levels, 1,024 UTF-8 bytes per reported path,
