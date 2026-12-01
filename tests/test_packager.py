@@ -89,6 +89,25 @@ class PackagerTests(unittest.TestCase):
         self.assertFalse((work/'outputs/score.txt').exists())
         self.assertEqual(result['process_exit_code'],7)
 
+    def test_public_package_warns_for_multi_command_but_not_single_command(self):
+        script = self.project / "work.py"
+        script.write_text("pass")
+        commands = self.root / "commands.json"
+        for count in (1, 2):
+            with self.subTest(count=count):
+                commands.write_text(json.dumps([["python", "work.py"]] * count))
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = main(["package", "--project", str(self.project),
+                                 "--commands", str(commands), "--output",
+                                 str(self.root / f"hint-{count}.colajob")])
+                self.assertEqual(code, 0, err.getvalue())
+                package = json.loads(out.getvalue())
+                self.assertEqual(bool(package["warnings"]), count == 2)
+                self.assertEqual("Warning: Multi-step workload" in err.getvalue(), count == 2)
+                if count == 2:
+                    self.assertIn("[[outputs.completed]]", package["warnings"][0])
+
     def test_dependencies_parse_ordinary_and_hashed_without_installing_locally(self):
         script=self.project/'run.py';script.write_text('pass')
         req=self.root/'requirements.txt';req.write_text('numpy>=2.1\npillow==11.3.0 # comment\nfoo==1 --hash=sha256:'+'a'*64+'\n')

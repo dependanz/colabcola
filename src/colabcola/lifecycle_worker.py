@@ -762,11 +762,17 @@ def run(config_path):
                         path.write_bytes(body)
                         members[name] = path
                     result = json.loads(members["result.json"].read_text())
-                    atomic(root / "attempt.json", {
+                    attempt_evidence = {
                         "attempt": config["attempt"], "restored_step": status.get("restored_step", 0),
                         "resume_sha256": (config.get("resume") or {}).get("sha256"),
                         "checkpoint_step": max(0, last_checkpoint),
-                    })
+                    }
+                    if config.get("artifact_groups"):
+                        # Bind the last verified cumulative completed-output commit to the
+                        # final snapshot, including an explicit null when none was published.
+                        # Drive listing and the worker's status file can lag the final commit.
+                        attempt_evidence["completed_artifacts_commit"] = status.get("artifacts_commit")
+                    atomic(root / "attempt.json", attempt_evidence)
                     members["attempt.json"] = root / "attempt.json"
                     if hardware_path.is_file():
                         members["hardware.json"] = hardware_path

@@ -74,6 +74,158 @@ These commands run in the installed controller environment. Native Windows
 PowerShell and Ubuntu WSL have both been exercised; they do not migrate or
 upgrade an older controller.
 
+## Protect completed stages in a multi-stage pipeline
+
+A successful job includes its declared outputs in the verified final archive.
+A failed job does not treat arbitrary files left on disk as successful results.
+If a later command fails, files written by earlier commands can be absent from
+the final ZIP even though they existed on the runtime. Use completion groups
+to publish independently durable, immutable stage outputs during execution.
+
+### Worked two-stage example
+
+Save the following three files in one project directory. This is a small CPU
+recipe that intentionally fails its second stage so that the recovery behavior
+is visible; use a fresh run directory when trying it. The same declaration
+works across named environments and packaged shell commands.
+
+**`pipeline.colaml`**
+
+```toml
+name = "staged-results"
+project = "."
+include = ["stage1.py", "stage2.py"]
+commands = [["python", "stage1.py"], ["python", "stage2.py"]]
+inputs = []
+
+[environment]
+dependencies = []
+
+[compute]
+gpu = "NONE"
+high_mem = false
+
+[outputs]
+include = ["outputs/**"]
+maximum_bytes = 1048576
+checkpoints = []
+logs = []
+
+[[outputs.completed]]
+marker = "outputs/stage1/complete.json"
+files = ["features.bin"]
+ready_when = { state = "complete" }
+
+[limits]
+timeout_seconds = 90
+max_seconds = 600
+max_runtimes = 1
+
+[execution]
+runtime_version = "latest"
+provider_backend = "legacy"
+```
+
+**`stage1.py`**
+
+```python
+import json
+from pathlib import Path
+
+stage = Path("outputs/stage1")
+stage.mkdir(parents=True, exist_ok=True)
+# Replace this small fixture with the finished result of the stage.
+(stage / "features.bin").write_bytes(b"complete features")
+
+# Publish the completion marker last, after all listed files are closed.
+temporary = stage / "complete.tmp"
+temporary.write_text(json.dumps({"state": "complete"}) + "\n",
+                     encoding="utf-8")
+temporary.replace(stage / "complete.json")
+```
+
+**`stage2.py`**
+
+```python
+from pathlib import Path
+
+stage = Path("outputs/stage2")
+stage.mkdir(parents=True, exist_ok=True)
+(stage / "partial.bin").write_bytes(b"unfinished")
+raise SystemExit(7)  # Intentional failure for this example.
+```
+
+Prepare, preflight, and run from the installed controller environment with
+your already-configured profile:
+
+```sh
+recipe="$PWD/pipeline.colaml"
+run_dir="$HOME/colabcola-runs/staged-results-1"
+
+colabcola run --profile default --colaml "$recipe" --run-dir "$run_dir" --non-interactive --prepare-only
+colabcola run --profile default --colaml "$recipe" --run-dir "$run_dir" --non-interactive --preflight-only
+colabcola run --profile default --colaml "$recipe" --run-dir "$run_dir" --non-interactive
+```
+
+The first two commands do not allocate a runtime. The last command uses up to
+one CPU allocation and is expected to exit with code 3 for the deliberately
+failed workload. The stage's own exit code 7 is retained in `result.json`.
+When both the completed snapshot and final diagnostic archive are verified,
+the failed-output inventory contains three paths, two recovered through
+the completed group (`features.bin` and `complete.json`) and one unprotected
+path (`partial.bin`). The final ZIP contains diagnostic metadata rather
+than these failed-job output files. The protected files are in the separately
+verified completed-artifact directory printed by the CLI.
+
+### Completion-marker contract
+
+- Paths in `files` are relative to the marker's directory. The marker itself
+  is included automatically. Every member, including the marker, must match
+  normal declared output patterns and fit the output bounds.
+- `ready_when` values are nonempty strings. Write all completed files first,
+  close them, then atomically rename a matching JSON marker into place.
+- A matching marker promises that its files are complete and immutable.
+  Do not overwrite protected files or their marker. Use a new stage/version
+  directory for a new result. For repeated independent stages, a marker
+  pattern such as `outputs/fits/*/complete.json` may be used with relative
+  filenames such as `model.pt`.
+- Completion is not the same as durability: the worker freezes and verifies
+  the files, uploads chunks, and publishes the commit last. A runtime lost
+  during the first publication can still lose that group. Only a verified
+  completed-output commit establishes recovery; no arbitrary sleep or
+  marker write guarantees that Drive has committed it.
+
+### Read the failed-job diagnostics
+
+The managed command reports `final_artifacts_status`,
+`completed_outputs_status`, and an `output_recovery` object on non-successful
+runs. The runtime's `result.json` includes a bounded `discarded_outputs`
+inventory of declared files excluded from the final archive. Its name does
+not mean all listed files were lost.
+
+The host distinguishes recovered content (matching SHA-256 and size),
+not-recovered versions, matching paths whose version is uncertain, and
+unknown recovery. For example, a large file that exceeded the bounded
+runtime hashing allowance can have a verified saved copy but still be
+classified as `version_uncertain` for the observed terminal version.
+A partial inventory reports only observed paths; missing or invalid
+inventory evidence has unknown totals, not zero discarded files. Counts
+refer to current-attempt completed-output copies, not every possible copy
+in logs, checkpoints, prior attempts or other storage.
+
+If the final-bound completed-output receipt is temporarily inaccessible,
+the final diagnostic bundle and terminal failure remain intact. Repeat
+the **same** recipe command and workspace to retry pending read-only
+recovery; a terminal run does not start a replacement runtime. Inspect
+the JSON summary and `launch.log` for the actual classifications. A
+packaging-time warning identifies explicit multi-command/named-step recipes
+without completion groups. It is advisory and does not automatically
+recover incomplete outputs or add a completion policy.
+
+See [failed-output inventory and recovery](LIFECYCLE.md#failed-output-inventory-issue-44)
+and [completed outputs](LIFECYCLE.md#completed-outputs-before-job-completion-development-010dev10)
+for the exact integrity and lifecycle bounds.
+
 ## Large private input files
 
 Use `[[private_inputs]]` for large regular files such as model weights that must
@@ -353,13 +505,16 @@ including partial setup or execution failures.
 
 `limits.timeout_seconds` bounds the workload sequence. `limits.max_seconds` is the
 shared managed budget, including allocation, transfer, environment setup and work.
-Named jobs reserve 30 seconds of that budget for finalization. Choose a total budget
-that allows package downloads and native builds; exhausting setup time prevents the
-steps from starting. The existing supervisor and recovery limits still apply.
+New managed plans reserve min(60 seconds, half the total budget) for finalization.
+Choose a total budget that allows package downloads and native builds; exhausting
+setup time prevents the steps from starting. A reserve is not a guarantee that
+publication succeeds under arbitrary infrastructure conditions. Older frozen
+plans retain their original execution policy.
 
-Each run currently builds fresh environments. Persistent environment and native-wheel
-caching is a separate feature. Completed output groups work across the ordered steps:
-write each marker only after its declared files are complete. A later failed step
+Named environments can reuse compatible cached environments when caching is
+explicitly enabled; otherwise they are provisioned for each runtime. Completed
+output groups work across the ordered steps: see [the worked completion-marker
+example](#protect-completed-stages-in-a-multi-stage-pipeline). A later failed step
 does not turn unfinished outputs into completed artifacts.
 
 The [two-environment worked example](../examples/multi_environment/README.md) has a

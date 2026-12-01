@@ -20,18 +20,18 @@ from colabcola import runtime
 from test_notebook import notebook_job
 
 
-# Issue #46: M2 intentionally updates the shared execution supervisor
-# for managed finalization budgets and durable failure evidence.
+# Issue #44: bounded failed-output inventory and M4 mount-identity correction
+# intentionally change generated notebook sources.
 # Keep exact fingerprints for every transport/isolation/input combination.
 _LEGACY_SOURCE_HASHES = {
-    (False, False, False): "caac75306c85060d9c42eac5d16b00a0965515855c5734ace0bb9929e2f16816",
-    (False, False, True): "249e32e218fc8b3d8c87b529e42fcb4fca2614064090dac4f85ea03cfdc5215a",
-    (False, True, False): "07d5adcff3bb0e5a6f0a9e9a5d5b0474a2e9a2db319cdfaeae80dd544a76dd26",
-    (False, True, True): "c20d000d94467cecc57d19d712fbbf0c7761440ae408dc4041dc6d56ed228c9c",
-    (True, False, False): "3bf7270f767a3105e6076c9cc07a37072ee641b5ddea051075e07a04723a0aea",
-    (True, False, True): "d6f1a9c3e16fab1bf2857b75faff1a49d828049a6d28242740af2018a4ee1c45",
-    (True, True, False): "78233199fb2bc225171f2401743c7dc4a4641104d25131a7fa1cf5136d39943f",
-    (True, True, True): "2321cf993c24d471aa23dbe23f18104bbd2192bc634ba627259df608c3596579",
+    (False, False, False): "34277f4bc6a69e890e138190bf51ed8f5a5432f567289db60c51c290485342ba",
+    (False, False, True): "3ac30fe73a5557979da429ca30be9ca78ef77f29678762f1f4ab8cee160d322f",
+    (False, True, False): "47075ae244549d6f7f5c95000945f3ed4d395a5be6de427555f999f1c34c47a1",
+    (False, True, True): "9020e83ead47b80635dad148188f84a803977529a7a4f561d89ab430976bd264",
+    (True, False, False): "63f5202bd251f1ad0821a7f73048dc257b245d35d7547863b48df87a63b4a867",
+    (True, False, True): "1c78629191669836f0e9e6e35fcd44bae54ad65b912902d26a440a541df42d69",
+    (True, True, False): "447f3cebf5eaf4e82c97795c82324ed42692681924f473882fafadd9fe47c4db",
+    (True, True, True): "b8b455badc85f7e8ee534b7ba36349d24b0e9d913a8317bdc492bfb5b56bb3d6",
 }
 
 
@@ -42,7 +42,7 @@ class NamedEnvironmentNotebookTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.prepared = []
 
-    def artifact(self, *, launcher=None, first_failure=False):
+    def artifact(self, *, launcher=None, first_failure=False, declare_outputs=False):
         source = self.root / "launch.py"
         source.write_text(launcher if launcher is not None else Path(runtime.__file__).with_name("step_launcher.py").read_text(), encoding="utf-8")
         helper = self.root / "environment_runtime.py"
@@ -73,6 +73,8 @@ p.write_text(json.dumps(values))
         commands = self.root / "commands.json"
         mapping = notebook_job(source, target="_colabcola/launch.py")
         mapping["entrypoint"]["argv"] = []
+        if declare_outputs:
+            mapping["outputs"] = [{"pattern": "outputs/**", "required": True, "maximum_bytes": 4096}]
         mapping["environments"] = {"prepare": {"python": "3.10"}, "evaluate": {"python": "3.12"}}
         mapping["steps"] = [
             {"name": "prepare", "environment": "prepare", "command": ["python", "first.py"], "cwd": "."},
@@ -161,6 +163,21 @@ p.write_text(json.dumps(values))
         self.assertEqual(result["steps"][0]["exit_code"], 7)
         self.assertNotEqual(result["steps"][1]["state"], "success")
         self.assertEqual(json.loads((namespace["COLABCOLA_JOB_ROOT"] / "outputs/order.json").read_text()), ["prepare"])
+
+    def test_failed_named_step_records_excluded_output_without_losing_step_evidence(self):
+        result, namespace, result_root, error = self.execute(
+            self.artifact(first_failure=True, declare_outputs=True))
+        self.assertIsNotNone(error)
+        self.assertEqual(result["terminal_state"], "job_failed")
+        self.assertEqual(result["failure"]["step"], "prepare")
+        self.assertEqual(result["failed_step"], "prepare")
+        self.assertEqual(result["outputs"], [])
+        inventory = result["discarded_outputs"]
+        output = namespace["COLABCOLA_JOB_ROOT"] / "outputs/order.json"
+        self.assertEqual(inventory["state"], "complete")
+        self.assertEqual(inventory["file_count"], 1)
+        self.assertEqual(inventory["bytes"], output.stat().st_size)
+        self.assertEqual(inventory["files"][0]["path"], "outputs/order.json")
 
     @unittest.skipUnless(os.name == "posix", "owned process-group teardown requires POSIX")
     def test_failed_step_descendant_cannot_keep_launcher_output_pipe_open(self):

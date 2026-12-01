@@ -36,13 +36,12 @@ class ConsoleUI:
             print("[colabcola] " + message, file=self.stream, flush=True)
             return
         from rich.text import Text
-        line = Text("[colabcola] ", style="dim cyan")
+        # Use the terminal's default foreground; dim/ANSI palette colors
+        # can be nearly invisible on customized dark or light backgrounds.
+        line = Text("[colabcola] ")
         if ": " in message and not message.startswith("["):
             stage, detail = message.split(": ", 1)
-            style = ("bold red" if stage == "Error" else
-                     "bold green" if stage == "Result" and detail.startswith("SUCCESS") else
-                     "bold")
-            line.append(stage + ": ", style=style)
+            line.append(stage + ": ", style="bold")
             line.append(detail)
         else:
             line.append(message)

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import zipfile
 from .console import ConsoleUI, emit_json
 from .lifecycle import TERMINAL, prepare, supervise, verify_final, recover_terminal_final
+from .failed_output_diagnostics import COMPLETED_OUTPUT_HINT, failed_output_recovery
 from .lifecycle_io import (LifecycleError, atomic, digest, encoded, read_regular, verified_inputs,
                            safe_file, ARTIFACT_BYTES, MAX_MEMBERS)
 
@@ -254,11 +255,60 @@ def _verify_completed_outputs(snapshot, job_id):
                 raise LifecycleError("saved completed-output integrity failure")
 
 
+def _show_failed_output_recovery(report, plan, progress):
+    observed = report["observed"]
+    if observed is None:
+        progress.say("Excluded outputs: unknown; no reliable failed-job inventory is available.")
+    elif report["inventory_state"] == "partial" and observed["files"] == 0:
+        progress.say("Excluded outputs: unknown; partial inventory found no reliably observable files.")
+    else:
+        qualifier = "at least " if report["inventory_state"] == "partial" else ""
+        progress.say(f"Excluded from final archive: {qualifier}{observed['files']} declared files "
+                     f"({observed['bytes']} bytes observed).")
+        labels = {"recovered": "Recovered by completed groups (content verified)",
+                  "not_recovered": "Not recovered as completed outputs",
+                  "version_uncertain": "Recovered path, version unconfirmed",
+                  "unknown": "Completed-output recovery unknown"}
+        for status, label in labels.items():
+            counts = report["by_status"][status]
+            progress.say(f"Outputs: {label}: {counts['files']} files ({counts['bytes']} bytes observed).")
+        pending = [row for row in report["files"] if row["status"] != "recovered"]
+        for row in pending[:10]:
+            progress.say(f"Output {row['status']}: {row['path']} ({row['size']} bytes)")
+        if len(pending) > 10:
+            progress.say(f"Outputs: {len(pending) - 10} more; see output_recovery in the JSON summary.")
+        if report["inventory_state"] == "partial":
+            progress.say("Outputs: inventory is partial; counts cover observed paths only.")
+        if pending:
+            progress.say("Outputs: classification covers current-attempt completed-output copies only; "
+                         "declared logs and checkpoints are recovered separately.")
+    if report["inventory_limitations"]:
+        progress.say("Outputs: inventory limitations: " + ", ".join(report["inventory_limitations"]))
+    if plan.get("artifact_groups"):
+        evidence = report["completed_output_evidence"]
+        if evidence == "pending":
+            progress.say("Outputs: terminal completed-output recovery is pending; "
+                         "reconnect to the same workspace to retry without allocating.")
+        elif evidence == "unconfirmed":
+            progress.say("Outputs: no authoritative terminal completed-output receipt is available; "
+                         "unmatched versions remain unknown.")
+        elif evidence == "invalid":
+            progress.say("Outputs: terminal completed-output receipt is invalid; inspect saved evidence.")
+    if report.get("other_attempt_completed_snapshot") is not None:
+        progress.say("Outputs: the saved completed-output snapshot is from another attempt; "
+                     "it does not establish recovery of this attempt's version.")
+    if ((observed is not None and any(report["by_status"][key]["files"]
+                                       for key in ("not_recovered", "version_uncertain", "unknown")))
+            or report["inventory_state"] != "complete"):
+        progress.say("Hint: " + COMPLETED_OUTPUT_HINT)
+
+
 def _report_result(state, plan, directory, progress, *, existing=False):
     final_directory = state.get("final", {}).get("local_directory")
     intermediate_directory = state.get("artifacts", {}).get("local_directory")
     final_status = "missing"
     terminal_state = None
+    result = None
     if final_directory:
         try:
             result = verify_final(final_directory, plan["job_id"])
@@ -296,6 +346,11 @@ def _report_result(state, plan, directory, progress, *, existing=False):
                       "final_artifacts_status": final_status, "completed_outputs_status": completed_status,
                       "final_terminal_state": terminal_state, "viewing_existing_run": existing,
                       "run_success": success, "reason": state.get("reason"), "hardware": state.get("hardware")}
+    if not success:
+        output_recovery = failed_output_recovery(
+            state, plan, result, completed_verified=completed_status == "verified")
+        summary["output_recovery"] = output_recovery
+        _show_failed_output_recovery(output_recovery, plan, progress)
     execution = state.get("execution_diagnostics")
     if execution:
         summary["execution_diagnostics"] = execution
@@ -462,6 +517,8 @@ def run_managed(command, invocation):
     if existing:
         if not state.get("final") and state.get("attempts"):
             progress.say("Checking Drive for late artifacts and saved logs from this existing run")
+        elif state.get("completed_output_reconciliation", {}).get("state") == "pending":
+            progress.say("Checking Drive for the terminal completed-output commit from this existing run")
         state = recover_terminal_final(directory, observer=progress)
         progress(state)
         return _report_result(state, plan, directory, progress, existing=True)

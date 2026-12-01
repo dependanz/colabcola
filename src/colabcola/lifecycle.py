@@ -16,6 +16,9 @@ import zipfile
 
 from .lifecycle_auth import authorization_health
 from .lifecycle_memory import read_host_memory, memory_alert
+from .failed_output_diagnostics import (
+    snapshot_identity_valid, snapshot_matches_reference, terminal_completed_receipt,
+)
 from .lifecycle_io import (DriveStore, LifecycleError, DriveAccessUnavailable, RuntimeStatusUnavailable,
                            AllocationRejected, atomic, digest, encoded,
                            publish, read_regular, recover, relative, snapshots, publish_files, verified_inputs, INPUT_BYTES, ARTIFACT_BYTES, RESULT_METADATA_BYTES,
@@ -24,6 +27,7 @@ from .lifecycle_io import (DriveStore, LifecycleError, DriveAccessUnavailable, R
 MAX_SECONDS = 86400
 FINAL_RECONCILIATION_GRACE_SECONDS = 30.0
 RUNTIME_STATUS_GRACE_SECONDS = 120.0
+COMPLETED_RECONCILIATION_SECONDS = 30.0
 
 TERMINAL = {"completed", "failed", "cancelled", "budget_exhausted"}
 
@@ -144,15 +148,38 @@ def _verified_execution_record(snapshot, root, plan, attempt):
         return None
 
 
-def recover_progress(engine, attempt, *, force_catalog=False, terminal=False):
-    """Recover current-attempt progress by exact ref or a fresh, scoped catalogue."""
+def _validate_completed_snapshot(snapshot, plan):
     import fnmatch
+    members = snapshot["commit"].get("members", {})
+    if snapshot["commit"].get("schema") != 2 or sum(m["bytes"] for m in members.values()) > ARTIFACT_BYTES:
+        raise LifecycleError("completed artifact snapshot exceeds5GiB or is not chunked")
+    rules = plan.get("artifact_output_rules", [])
+    if any(not n.startswith("outputs/") or not any(fnmatch.fnmatchcase(n, r["pattern"]) for r in rules) for n in members):
+        raise LifecycleError("completed artifact snapshot is outside declared outputs")
+    for rule in rules:
+        if sum(v["bytes"] for n, v in members.items() if fnmatch.fnmatchcase(n, rule["pattern"])) > rule["maximum_bytes"]:
+            raise LifecycleError("completed artifact snapshot exceeds declared output bound")
+
+
+def _completed_head_extends(previous, latest):
+    """An attempt's completed snapshots are cumulative, immutable versions."""
+    old, new = previous["commit"], latest["commit"]
+    if new["step"] < old["step"]:
+        return False
+    members = new["members"]
+    return all(name in members and all(members[name][k] == member[k] for k in ("bytes", "sha256"))
+               for name, member in old["members"].items())
+
+
+def recover_progress(engine, attempt, *, force_catalog=False, terminal=False, kinds=("logs", "artifacts")):
+    """Recover current-attempt progress by exact ref or a fresh, scoped catalogue."""
     worker = engine.state.get("worker", {})
     # After loss of status access, an old worker receipt must not mask newer
     # Drive commits. Keep catalogue mode until a valid status catches up.
     catalogue_pending = bool(attempt.get("progress_catalog_pending"))
     force_catalog = force_catalog or catalogue_pending
-    for kind, field in (("logs", "logs"), ("artifacts", "artifacts")):
+    for kind in kinds:
+        field = kind
         reference = worker.get(kind + "_commit") if worker.get("attempt") == attempt["number"] else None
         if kind == "artifacts" and not (engine.plan.get("artifact_groups") or reference or engine.state.get(field)):
             continue
@@ -190,15 +217,12 @@ def recover_progress(engine, attempt, *, force_catalog=False, terminal=False):
         if ambiguous_order and kind == "artifacts":
             continue
         if kind == "artifacts":
-            members = latest["commit"].get("members", {})
-            if latest["commit"].get("schema") != 2 or sum(m["bytes"] for m in members.values()) > ARTIFACT_BYTES:
-                raise LifecycleError("completed artifact snapshot exceeds5GiB or is not chunked")
-            rules = engine.plan.get("artifact_output_rules", [])
-            if any(not n.startswith("outputs/") or not any(fnmatch.fnmatchcase(n, r["pattern"]) for r in rules) for n in members):
-                raise LifecycleError("completed artifact snapshot is outside declared outputs")
-            for rule in rules:
-                if sum(v["bytes"] for n, v in members.items() if fnmatch.fnmatchcase(n, rule["pattern"])) > rule["maximum_bytes"]:
-                    raise LifecycleError("completed artifact snapshot exceeds declared output bound")
+            _validate_completed_snapshot(latest, engine.plan)
+            if snapshot_identity_valid(previous, engine.plan, attempt["number"], "artifacts"):
+                if latest["commit"]["step"] < previous_commit["step"]:
+                    continue  # A stale listing/receipt must not rewind protected files.
+                if not _completed_head_extends(previous, latest):
+                    raise LifecycleError("completed artifact head is not cumulative")
         root = recover(engine.store, latest, engine.directory / field / latest["sha256"], previous=previous)
         if kind == "logs" and not terminal and engine.state["phase"] not in TERMINAL:
             engine._record_workload_execution(attempt, _verified_execution_record(latest, root, engine.plan, attempt),
@@ -224,11 +248,108 @@ def recover_progress(engine, attempt, *, force_catalog=False, terminal=False):
                     **{field: {**latest, "local_directory": str(root)}})
 
 
+def _queue_final_completed_reconciliation(engine, attempt):
+    """Classify the locally verified terminal receipt without delaying cleanup."""
+    if not engine.plan.get("artifact_groups"):
+        return
+    final = engine.state["final"]
+    number = attempt["number"]
+    evidence, reference = terminal_completed_receipt(final, engine.plan, number)
+    current = engine.state.get("artifacts", {})
+    current_valid = snapshot_identity_valid(current, engine.plan, number, "artifacts")
+    if evidence == "reference":
+        status = "verified" if current_valid and snapshot_matches_reference(current, reference) else "pending"
+    elif evidence == "none":
+        status = "invalid" if current_valid else "none"
+    elif evidence == "unconfirmed":
+        status = "pending"  # Legacy worker: try one best-effort catalogue recovery.
+    else:
+        status = evidence
+    engine.state["completed_output_reconciliation"] = {
+        "attempt": number, "final_sha256": final["sha256"], "state": status,
+        "receipt_state": evidence,
+    }
+
+
+def _completed_reconciliation_pending(state):
+    record = state.get("completed_output_reconciliation", {})
+    final = state.get("final", {})
+    attempts = state.get("attempts", [])
+    return bool(attempts and final and record.get("state") == "pending"
+                and record.get("attempt") == attempts[-1]["number"]
+                and record.get("final_sha256") == final.get("sha256"))
+
+
+def _recover_final_completed_outputs(engine, attempt):
+    """After owned cleanup, reconcile the exact final-bound commit or legacy catalogue.
+
+    No runtime access, allocation, upload or change to the terminal outcome.
+    Retryable failures retain the pending marker, so reconnect can recover later.
+    """
+    if not _completed_reconciliation_pending(engine.state):
+        return
+    final = engine.state["final"]
+    number = attempt["number"]
+    receipt_state, reference = terminal_completed_receipt(final, engine.plan, number)
+    record = {**engine.state["completed_output_reconciliation"], "receipt_state": receipt_state}
+    current = engine.state.get("artifacts", {})
+    # Real DriveStore supports request deadlines. Chunk caching allows a later
+    # reconnect to continue recovering large snapshots after this read window.
+    has_deadline = hasattr(engine.store, "deadline")
+    prior_deadline = getattr(engine.store, "deadline", None)
+    if has_deadline:
+        end = time.time() + COMPLETED_RECONCILIATION_SECONDS
+        engine.store.deadline = min(end, prior_deadline) if prior_deadline is not None else end
+    try:
+        if receipt_state == "reference":
+            if (snapshot_identity_valid(current, engine.plan, number, "artifacts")
+                    and snapshot_matches_reference(current, reference)):
+                record["state"] = "verified"
+            else:
+                latest = reported_snapshot(engine.store, engine.plan, attempt, reference, "artifacts")
+                if not snapshot_identity_valid(latest, engine.plan, number, "artifacts"):
+                    raise LifecycleError("terminal completed-output commit integrity mismatch")
+                _validate_completed_snapshot(latest, engine.plan)
+                if (snapshot_identity_valid(current, engine.plan, number, "artifacts")
+                        and not _completed_head_extends(current, latest)):
+                    raise LifecycleError("terminal completed-output receipt conflicts with the verified cumulative head")
+                root = recover(engine.store, latest, engine.directory / "artifacts" / latest["sha256"])
+                engine.state["artifacts"] = {**latest, "local_directory": str(root)}
+                record["state"] = "verified"
+                record.pop("error_type", None)
+                engine.save("late_completed_artifacts_verified",
+                            completed_output_reconciliation=record)
+                return
+        elif receipt_state == "unconfirmed":
+            # Older frozen workers did not bind their terminal completed head.
+            # The catalogue may be incomplete; recover available copies but
+            # never treat absence from that catalogue as conclusive loss.
+            recover_progress(engine, attempt, force_catalog=True, terminal=True, kinds=("artifacts",))
+            record["state"] = "unconfirmed"
+        elif receipt_state == "none":
+            record["state"] = ("invalid" if snapshot_identity_valid(current, engine.plan, number, "artifacts")
+                               else "none")
+        else:
+            record["state"] = receipt_state
+        record.pop("error_type", None)
+        engine.save("completed_output_reconciliation_finished", completed_output_reconciliation=record)
+    except Exception as exc:
+        record.update(state="pending", error_type=type(exc).__name__)
+        if record != engine.state.get("completed_output_reconciliation"):
+            engine.save("completed_output_reconciliation_pending", completed_output_reconciliation=record)
+    finally:
+        if has_deadline:
+            engine.store.deadline = prior_deadline
+
+
 def recover_terminal_published(engine):
     """Read-only Drive recovery; retain terminal outcome and consumed attempt bounds."""
-    if engine.state["phase"] not in TERMINAL or engine.state.get("final") or not engine.state.get("attempts"):
+    if engine.state["phase"] not in TERMINAL or not engine.state.get("attempts"):
         return engine.state
     attempt = engine.state["attempts"][-1]
+    if engine.state.get("final"):
+        _recover_final_completed_outputs(engine, attempt)
+        return engine.state
     recover_progress(engine, attempt, force_catalog=True, terminal=True)
     reference = engine.state.get("worker", {}).get("final_commit")
     finals = [f for f in snapshots(engine.store, engine.plan, "final") if f["commit"]["attempt"] == attempt["number"]]
@@ -240,7 +361,10 @@ def recover_terminal_published(engine):
         verify_final(root, engine.plan["job_id"])
         if engine.state.get("execution_diagnostics"):
             engine.state["execution_diagnostics"]["final_artifacts_recovered"] = True
-        engine.save("late_final_artifacts_verified", final={**final, "local_directory": str(root)})
+        engine.state["final"] = {**final, "local_directory": str(root)}
+        _queue_final_completed_reconciliation(engine, attempt)
+        engine.save("late_final_artifacts_verified")
+        _recover_final_completed_outputs(engine, attempt)
     return engine.state
 
 
@@ -249,7 +373,8 @@ def recover_terminal_final(directory, *, store=None, observer=None):
     directory = Path(directory)
     with run_lock(directory):
         state = json.loads((directory / "state.json").read_text())
-        if state["phase"] not in TERMINAL or state.get("final") or not state.get("attempts"):
+        if (state["phase"] not in TERMINAL or not state.get("attempts")
+                or (state.get("final") and not _completed_reconciliation_pending(state))):
             return state
         plan = json.loads((directory / "plan.json").read_text())
         token = lambda: get_token(plan["token_command"])
@@ -743,6 +868,7 @@ class Supervisor:
             root = recover(self.store, final, self.directory / "artifacts" / final["sha256"])
             result = verify_final(root, self.plan["job_id"])
             self.state["final"] = {**final, "local_directory": str(root)}
+            _queue_final_completed_reconciliation(self, attempt)
             if result.get("terminal_state") != "success":
                 record = _verified_execution_record(final, root, self.plan, attempt)
                 # A final result may survive even when the live journal write
@@ -1125,9 +1251,11 @@ def prepare(args):
         private_input_disk_requirements(manifest)
         plan["private_inputs"] = manifest["private_inputs"]
         plan["private_input_sources"] = plan_sources(spec)
+    # Freeze the declared patterns even without completed groups, so failure
+    # inventories can be checked against the approved job on the host.
+    plan["artifact_output_rules"] = [{"pattern": o.pattern, "maximum_bytes": o.maximum_bytes} for o in spec.outputs]
     if spec.managed_recovery.artifact_groups:
         plan["artifact_groups"] = [g.mapping() for g in spec.managed_recovery.artifact_groups]
-        plan["artifact_output_rules"] = [{"pattern": o.pattern, "maximum_bytes": o.maximum_bytes} for o in spec.outputs]
     if input_size > 32 * 1024 * 1024:
         plan["input_transport"] = "drive_chunks"
     DriveStore(plan["parent"], plan["run_id"], lambda: "")  # Local validation only.
@@ -1180,7 +1308,8 @@ def supervise(directory, approve, observer=None, *, preflight_only=False, valida
                     engine.advance()
                     if engine.state["phase"] not in TERMINAL:
                         time.sleep(5)
-            if not engine.state.get("final") and time.time() < engine.state.get("deadline", 0):
+            if (_completed_reconciliation_pending(engine.state)
+                    or (not engine.state.get("final") and time.time() < engine.state.get("deadline", 0))):
                 try:
                     recover_terminal_published(engine)
                 except Exception as exc:
