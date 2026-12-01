@@ -494,10 +494,36 @@ def invoke(args):
     return {"exit_code": process.returncode, "summary": summary, "elapsed_seconds": time.monotonic() - started}
 
 
-def run(root, case, profile):
+def require_unlaunched_workspace(workspace, journal, plan):
+    """Permit a deliberate preflight retry, never a second allocation."""
+    require(not workspace.is_symlink() and workspace.is_dir()
+            and not journal.is_symlink() and journal.is_dir(), "unsafe prepared workspace")
+    for name in ("integration-intent.json", "integration-cli.json", "integration-acceptance.json"):
+        require(not os.path.lexists(workspace / name),
+                "launch evidence already exists; inspect the original journal, never auto-rerun")
+    state = load(journal / "state.json")
+    require(state["phase"] == "prepared" and state["attempts"] == []
+            and state.get("deadline") is None
+            and all(row["event"].startswith("preflight_") for row in state["events"]),
+            "workspace is not an unlaunched prepared case")
+    previous = load(workspace / "cli-exit.json")
+    require((previous.get("prepare_only") is True or previous.get("preflight_only") is True)
+            and previous.get("phase") == "prepared" and previous.get("attempts") == 0
+            and previous.get("job_id") == plan["job_id"]
+            and previous.get("approval_sha256") == digest(encoded(plan)),
+            "prior CLI evidence does not bind an unlaunched prepared case")
+
+
+def run(root, case, profile, *, resume_prepared=False, allow_active_assignments=()):
     meta = suite_metadata(root)
     workspace = root / case
-    require(not workspace.exists(), "case already exists; use verify or inspect original journal, never auto-rerun")
+    if resume_prepared:
+        require(workspace.is_dir(), "resume requires an existing prepared case")
+        journal, plan = frozen_plan(workspace, meta, case)
+        require_unlaunched_workspace(workspace, journal, plan)
+    else:
+        require(not os.path.lexists(workspace),
+                "case already exists; use --resume-prepared only for an unlaunched prepared case, or verify")
     if case != "G1":
         require(load(root / "G1" / "integration-acceptance.json")["functional_pass"], "G1 not accepted")
     if case == "G3":
@@ -506,14 +532,18 @@ def run(root, case, profile):
                 "G2 did not publish a verified cold cache; do not consume a speculative G3 allocation")
     args = ["run", "--profile", profile, "--colaml", str(recipe_file(root, case)),
             "--run-dir", str(workspace), "--non-interactive"]
-    require(invoke(args + ["--prepare-only"])["exit_code"] == 0, "prepare failed")
+    for endpoint in allow_active_assignments:
+        args.extend(["--allow-active-assignment", endpoint])
+    if not resume_prepared:
+        require(invoke(args + ["--prepare-only"])["exit_code"] == 0, "prepare failed")
     journal, plan = frozen_plan(workspace, meta, case)
+    require_unlaunched_workspace(workspace, journal, plan)
     if case == "G3":
         require(plan["job_id"] == cold["job_id"], "G3 job differs from G2")
     require(invoke(args + ["--preflight-only"])["exit_code"] == 0, "preflight failed; no allocation requested")
     state = load(journal / "state.json")
-    require(state["phase"] == "prepared" and state["attempts"] == [] and
-            state["preflight"]["state"] == "passed", "not a freshly admitted case")
+    require_unlaunched_workspace(workspace, journal, plan)
+    require(state["preflight"]["state"] == "passed", "not a freshly admitted case")
     with (workspace / "integration-intent.json").open("x", encoding="utf-8") as stream:
         json.dump({"plan_sha256": digest(encoded(plan)), "preflight": state["preflight"],
                    "case": case}, stream)
@@ -534,7 +564,13 @@ def main():
     parser.add_argument("--suite", required=True, type=Path)
     parser.add_argument("--case", choices=CASES)
     parser.add_argument("--profile", default="default")
+    parser.add_argument("--resume-prepared", action="store_true",
+                        help="retry admission of an existing case with zero launch evidence")
+    parser.add_argument("--allow-active-assignment", action="append", default=[],
+                        help="explicitly permit a known concurrent assignment during both preflights")
     args = parser.parse_args()
+    if args.action != "run" and (args.resume_prepared or args.allow_active_assignment):
+        parser.error("resume and assignment overrides apply only to run")
     root = args.suite.resolve()
     if args.action == "init":
         print(json.dumps(initialize(root), indent=2), flush=True)
@@ -543,7 +579,8 @@ def main():
     else:
         require(args.case is not None, "--case is required")
         if args.action == "run":
-            run(root, args.case, args.profile)
+            run(root, args.case, args.profile, resume_prepared=args.resume_prepared,
+                allow_active_assignments=args.allow_active_assignment)
         else:
             verify(root, args.case)
 
