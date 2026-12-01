@@ -25,6 +25,8 @@ HASH_STATUSES = frozenset({"verified", "unavailable", "hardlinked", "budget",
 LIMITATIONS = frozenset({
     "deadline", "depth_limit", "entry_limit", "file_limit", "pattern_limit",
     "pattern_limit_or_unsafe", "unsafe_or_long_path", "unsafe_entry",
+    "symlink_entry", "reparse_point_entry", "nonregular_entry",
+    "mount_boundary", "mount_identity_unavailable", "device_boundary",
     "entry_unreadable_or_changed", "file_changed", "file_unreadable_or_changed",
     "directory_changed_or_unsafe", "directory_unreadable_or_changed",
     "unsafe_job_root", "job_root_unavailable", "job_root_not_verified",
