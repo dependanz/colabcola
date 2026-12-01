@@ -253,6 +253,52 @@ print("M3_STAGE3_FINISHED", flush=True)
 '''
 
 
+class RecipeGuideTests(unittest.TestCase):
+    def test_documented_recipe_and_exact_stage_sources_package_and_execute_offline(self):
+        from colabcola.compiler import compile_invocation
+        from colabcola.invocation import load_job_invocation
+        import re
+
+        guide = (Path(__file__).resolve().parents[1] / "docs" / "RECIPES.md").read_text(encoding="utf-8")
+        section = guide.split("### Worked two-stage example", 1)[1].split("### Completion-marker contract", 1)[0]
+        files = re.findall(r"\*\*`([^`]+)`\*\*\s*\n\s*```(?:toml|python)\n(.*?)\n```", section, re.DOTALL)
+        self.assertEqual([name for name, _ in files], ["pipeline.colaml", "stage1.py", "stage2.py"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            for name, body in files:
+                (project / name).write_text(body + "\n", encoding="utf-8")
+            job = root / "documented.colajob"
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = cli_main(["package", "--colaml", str(project / "pipeline.colaml"),
+                                 "--non-interactive", "--output", str(job)])
+            self.assertEqual(code, 0, err.getvalue())
+            self.assertEqual(json.loads(out.getvalue())["warnings"], [])
+            spec = load_job_invocation(job).spec
+            self.assertEqual(spec.managed_recovery.artifact_groups[0].mapping(),
+                             {"marker": "outputs/stage1/complete.json", "files": ["features.bin"],
+                              "ready_when": {"state": "complete"}})
+            compiled = compile_invocation(load_job_invocation(job), root / "notebook.ipynb")
+            content = root / "content"
+            namespace = {"COLABCOLA_CONTENT_ROOT_OVERRIDE": str(content)}
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, "job_failed"):
+                    for cell in json.loads(compiled.notebook_bytes)["cells"]:
+                        if cell["cell_type"] == "code":
+                            exec(cell["source"], namespace)
+            result = lifecycle.verify_final(content / "colabcola" / "results" / compiled.job_id,
+                                            compiled.job_id)
+            self.assertEqual(result["process_exit_code"], 7)
+            self.assertEqual(result["outputs"], [])
+            inventory = result["discarded_outputs"]
+            self.assertEqual(inventory["state"], "complete")
+            self.assertEqual([row["path"] for row in inventory["files"]],
+                             ["outputs/stage1/complete.json", "outputs/stage1/features.bin",
+                              "outputs/stage2/partial.bin"])
+
+
 @unittest.skipUnless(sys.platform == "linux" and hasattr(os, "pidfd_open")
                      and hasattr(signal, "pidfd_send_signal"),
                      "M3 real managed Linux worker/session acceptance")
@@ -286,7 +332,6 @@ class Issue44Acceptance(unittest.TestCase):
         store = LocalStore(root / "store", scenario, controller=True)
         provider = LocalProvider(root, store, scenario)
         self.addCleanup(provider.close_fixture)
-        self.addCleanup(lambda: None)
         arguments = ["run", "--colaml", str(recipe), "--run-dir", str(workspace),
                      "--non-interactive", "--allow-active-assignment", "unrelated"]
 
