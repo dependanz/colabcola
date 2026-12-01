@@ -6,11 +6,12 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 from colabcola.cli import main
 from colabcola.invocation import load_job_invocation
 from colabcola.bundle import build_bundle
-from colabcola.lifecycle_io import digest
+from colabcola.lifecycle_io import atomic, digest, encoded
 
 SOURCE = Path(__file__).resolve().parents[1] / "examples/integrated_gpu/suite.py"
 spec = importlib.util.spec_from_file_location("integrated_gpu_suite", SOURCE)
@@ -65,6 +66,80 @@ class IntegratedGpuFixtureTests(unittest.TestCase):
                 record.pop("cache", None)
                 record.pop("cache_cpu", None)
             self.assertEqual(ac, bc)
+
+    def test_resume_guard_accepts_only_prepared_zero_attempt_journal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "G1"
+            journal = workspace / "g1.run"
+            journal.mkdir(parents=True)
+            plan = {"job_id": "a" * 64}
+            base = {"phase": "prepared", "attempts": [],
+                    "events": [{"event": "preflight_failed"}, {"event": "preflight_passed"}]}
+            previous = {"preflight_only": True, "phase": "prepared", "attempts": 0,
+                        "job_id": plan["job_id"], "approval_sha256": digest(encoded(plan)),
+                        "exit_code": 2}
+            atomic(journal / "state.json", base)
+            atomic(workspace / "cli-exit.json", previous)
+            suite.require_unlaunched_workspace(workspace, journal, plan)
+            for change in ({"phase": "failed"}, {"attempts": [{"number": 1}]},
+                           {"deadline": 1234},
+                           {"events": [{"event": "allocation_intent"}]},
+                           {"events": [{"event": "private_inputs_staged"}]}):
+                with self.subTest(change=change):
+                    atomic(journal / "state.json", {**base, **change})
+                    with self.assertRaisesRegex(RuntimeError, "not an unlaunched"):
+                        suite.require_unlaunched_workspace(workspace, journal, plan)
+            atomic(journal / "state.json", base)
+            for name in ("integration-intent.json", "integration-cli.json", "integration-acceptance.json"):
+                with self.subTest(name=name):
+                    (workspace / name).touch()
+                    with self.assertRaisesRegex(RuntimeError, "launch evidence"):
+                        suite.require_unlaunched_workspace(workspace, journal, plan)
+                    (workspace / name).unlink()
+            atomic(workspace / "cli-exit.json", {**previous, "approval_sha256": "b"*64})
+            with self.assertRaisesRegex(RuntimeError, "prior CLI evidence"):
+                suite.require_unlaunched_workspace(workspace, journal, plan)
+
+    def test_resume_rechecks_admission_without_repackaging_and_forwards_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "G1"
+            journal = workspace / "g1.run"
+            journal.mkdir(parents=True)
+            plan = {"job_id": "a"*64}
+            state = {"phase": "prepared", "attempts": [], "events": [],
+                     "preflight": {"state": "failed"}}
+            previous = {"preflight_only": True, "phase": "prepared", "attempts": 0,
+                        "job_id": plan["job_id"], "approval_sha256": digest(encoded(plan)),
+                        "exit_code": 2}
+            atomic(journal / "state.json", state)
+            atomic(workspace / "cli-exit.json", previous)
+            invocations = []
+
+            def invoke(args):
+                invocations.append(list(args))
+                self.assertNotIn("--prepare-only", args)
+                self.assertEqual(args[args.index("--allow-active-assignment")+1], "known-runtime")
+                if "--preflight-only" in args:
+                    atomic(journal / "state.json", {**state, "preflight": {"state": "passed"}})
+                else:
+                    self.assertTrue((workspace / "integration-intent.json").is_file())
+                return {"exit_code": 0, "summary": {}}
+
+            with mock.patch.object(suite, "suite_metadata", return_value={}), \
+                 mock.patch.object(suite, "frozen_plan", return_value=(journal, plan)), \
+                 mock.patch.object(suite, "invoke", side_effect=invoke), \
+                 mock.patch.object(suite, "verify", return_value={"cache_gate": "not_requested"}), \
+                 mock.patch.object(suite, "comparison"):
+                suite.run(root, "G1", "default", resume_prepared=True,
+                          allow_active_assignments=["known-runtime"])
+                self.assertEqual(len(invocations), 2)
+                self.assertEqual(invocations[0], invocations[1] + ["--preflight-only"])
+                self.assertEqual(suite.load(workspace / "integration-cli.json")["plan_sha256"],
+                                 digest(encoded(plan)))
+                with self.assertRaisesRegex(RuntimeError, "launch evidence"):
+                    suite.run(root, "G1", "default", resume_prepared=True)
+                self.assertEqual(len(invocations), 2)
 
     def test_economics_does_not_claim_break_even_when_restore_is_slower(self):
         self.assertIsNone(suite.positive_reuses(33.1, 186.42, 71.95))
