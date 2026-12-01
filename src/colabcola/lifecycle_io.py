@@ -1152,7 +1152,9 @@ def native_wheel_identity(value):
     if (not isinstance(filename, str) or len(filename) > 240
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*\.whl", filename)
             or len(filename[:-4].split("-")) not in (5, 6)
-            or any(not part for part in filename[:-4].split("-"))):
+            or any(not part for part in filename[:-4].split("-"))
+            or re.fullmatch(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])",
+                            filename.split(".", 1)[0], re.IGNORECASE)):
         raise LifecycleError("invalid native wheel filename")
     if type(value["bytes"]) is not int or not 0 < value["bytes"] <= NATIVE_WHEEL_CACHE_BYTES:
         raise LifecycleError("native wheel exceeds its byte bound")
@@ -1161,7 +1163,7 @@ def native_wheel_identity(value):
 
 def _native_wheel_build_seconds(value):
     import math
-    if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 86400:
+    if type(value) not in (int, float) or not 0 <= value <= 86400 or not math.isfinite(value):
         raise LifecycleError("invalid native wheel build duration")
     return value
 
@@ -1170,13 +1172,21 @@ def _native_wheel_verify_source(source, wheel, deadline):
     import stat
     source = Path(source)
     _private_asset_remaining(deadline)
-    if source.name != wheel["filename"] or source.is_symlink() or not source.is_file():
+    def regular(info):
+        return (stat.S_ISREG(info.st_mode) and
+                not (getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)))
+    def identity(info):
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    if source.name != wheel["filename"]:
+        raise LifecycleError("native wheel source must be a matching regular file")
+    before = source.lstat()
+    if not regular(before):
         raise LifecycleError("native wheel source must be a matching regular file")
     with os.fdopen(os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) |
                           getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)), "rb") as stream:
         initial = os.fstat(stream.fileno())
-        if not stat.S_ISREG(initial.st_mode) or initial.st_size != wheel["bytes"]:
-            raise LifecycleError("native wheel source size or type differs")
+        if not regular(initial) or initial.st_size != wheel["bytes"] or identity(initial) != identity(before):
+            raise LifecycleError("native wheel source size, type or identity differs")
         remaining = wheel["bytes"]
         check = hashlib.sha256()
         while remaining:
@@ -1187,9 +1197,10 @@ def _native_wheel_verify_source(source, wheel, deadline):
             remaining -= len(block)
             check.update(block)
         final = os.fstat(stream.fileno())
+        current = source.lstat()
         if (stream.read(1) or check.hexdigest() != wheel["sha256"]
-                or final.st_size != initial.st_size or final.st_mtime_ns != initial.st_mtime_ns
-                or final.st_ctime_ns != initial.st_ctime_ns):
+                or not regular(current) or identity(final) != identity(initial)
+                or identity(current) != identity(initial)):
             raise LifecycleError("native wheel source differs from verified identity")
     _private_asset_remaining(deadline)
 
