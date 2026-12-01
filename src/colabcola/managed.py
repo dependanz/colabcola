@@ -259,6 +259,8 @@ def _show_failed_output_recovery(report, plan, progress):
     observed = report["observed"]
     if observed is None:
         progress.say("Excluded outputs: unknown; no reliable failed-job inventory is available.")
+    elif report["inventory_state"] == "partial" and observed["files"] == 0:
+        progress.say("Excluded outputs: unknown; partial inventory found no reliably observable files.")
     else:
         qualifier = "at least " if report["inventory_state"] == "partial" else ""
         progress.say(f"Excluded from final archive: {qualifier}{observed['files']} declared files "
@@ -280,6 +282,8 @@ def _show_failed_output_recovery(report, plan, progress):
         if pending:
             progress.say("Outputs: classification covers current-attempt completed-output copies only; "
                          "declared logs and checkpoints are recovered separately.")
+    if report["inventory_limitations"]:
+        progress.say("Outputs: inventory limitations: " + ", ".join(report["inventory_limitations"]))
     if plan.get("artifact_groups"):
         evidence = report["completed_output_evidence"]
         if evidence == "pending":
