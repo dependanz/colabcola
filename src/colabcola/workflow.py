@@ -22,6 +22,8 @@ def _utc():
 
 
 def _redact(text):
+    # Rich SGR styles belong to the interactive terminal, not retained logs.
+    text = re.sub(r"\x1b\[[0-9;:]*m", "", text)
     text = re.sub(r"(?i)(bearer\s+)\S+", r"\1[redacted]", text)
     return re.sub(r"(?i)((?:access_token|refresh_token|client_secret|authorization)[\"']?\s*[:=]\s*[\"']?)[^\s\"'&,}]+",r"\1[redacted]",text)
 
