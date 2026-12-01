@@ -173,14 +173,35 @@ class NativeWheelCacheStorageTests(unittest.TestCase):
     def test_invalid_identity_source_or_deadline_never_writes(self):
         for change in ({"key": "../key"}, {"deadline": float("inf")},
                        {"deadline": time.time() - 1}, {"build_seconds": True},
+                       {"build_seconds": 10**400},
                        {"wheel": {**self.wheel, "bytes": lio.NATIVE_WHEEL_CACHE_BYTES + 1}},
                        {"wheel": {**self.wheel, "filename": "../" + self.source.name}},
                        {"wheel": {**self.wheel, "filename": "ordinary.txt"}},
+                       {"wheel": {**self.wheel, "filename": "NUL.foo-1-cp312-cp312-linux_x86_64.whl"}},
                        {"wheel": {**self.wheel, "sha256": "f" * 64}}):
             with self.subTest(change=change):
                 with self.assertRaises((lio.LifecycleError, TimeoutError)):
                     self.publish(**change)
         self.assertFalse(self.drive.objects)
+
+    def test_nonregular_source_rejected_before_remote_access(self):
+        self.source.unlink()
+        self.source.mkdir()
+        with self.assertRaisesRegex(lio.LifecycleError, "matching regular file"):
+            self.publish()
+        self.assertFalse(self.drive.events)
+
+    def test_symlink_source_rejected_before_remote_access(self):
+        target = self.root / "outside-wheel"
+        target.write_bytes(self.body)
+        self.source.unlink()
+        try:
+            self.source.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink creation unavailable")
+        with self.assertRaisesRegex(lio.LifecycleError, "matching regular file"):
+            self.publish()
+        self.assertFalse(self.drive.events)
 
     def test_shared_or_foreign_catalogue_refused_before_payload_read(self):
         self.publish()
