@@ -9,11 +9,13 @@ import json
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from unittest import mock
+from types import SimpleNamespace
 import zipfile
 
 from colabcola import (
@@ -40,6 +42,43 @@ def supports_safe_hashes():
     return (os.scandir in os.supports_fd and os.open in os.supports_dir_fd
             and os.stat in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
             and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NONBLOCK"))
+
+
+def supports_mount_identity():
+    return (sys.platform.startswith("linux") and supports_safe_hashes()
+            and hasattr(os, "O_PATH"))
+
+
+class OverlayMetadata:
+    """Model overlayfs stat(2): regular files may have nonuniform st_dev.
+
+    Actual paths, descriptors, mount IDs and file reads remain real. Only
+    the inode device number from stat/fstat/lstat is varied consistently.
+    """
+    def __init__(self):
+        self.supports_dir_fd = (os.supports_dir_fd - {os.stat}) | {self.stat}
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    @staticmethod
+    def adjust(info):
+        if not stat.S_ISREG(info.st_mode):
+            return info
+        fields = {name: getattr(info, name) for name in (
+            "st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns",
+            "st_ctime_ns", "st_nlink")}
+        fields["st_dev"] += 1000000
+        return SimpleNamespace(**fields)
+
+    def stat(self, *args, **kwargs):
+        return self.adjust(os.stat(*args, **kwargs))
+
+    def lstat(self, *args, **kwargs):
+        return self.adjust(os.lstat(*args, **kwargs))
+
+    def fstat(self, fd):
+        return self.adjust(os.fstat(fd))
 
 
 class FailedOutputInventoryTests(unittest.TestCase):
@@ -110,6 +149,8 @@ class FailedOutputInventoryTests(unittest.TestCase):
         report = self.scan("outputs/**")
         self.assertEqual(report["state"], "partial")
         self.assertIn("unsafe_entry", report["limitations"])
+        self.assertIn("symlink_entry", report["limitations"])
+        self.assertIn("nonregular_entry", report["limitations"])
         self.assertEqual([f["path"] for f in report["files"]], ["outputs/ok.txt"])
         self.assertEqual(report["bytes"], 3)
         self.assertNotIn("outside-secret", json.dumps(report))
@@ -126,6 +167,60 @@ class FailedOutputInventoryTests(unittest.TestCase):
         self.assertEqual(report["bytes"], 8)
         self.assertIsNone(report["files"][0]["sha256"])
         self.assertIn(report["files"][0]["hash_status"], ("hardlinked", "unavailable"))
+
+    @unittest.skipUnless(supports_mount_identity(), "requires Linux descriptor mount identity")
+    def test_overlay_regular_file_device_mismatch_on_same_mount_is_not_unsafe(self):
+        path = self.write("outputs/stage1/features.bin", b"features")
+        second = self.write("outputs/stage2/partial.bin", b"partial")
+        with mock.patch.object(inventory, "os", OverlayMetadata()):
+            self.assertNotEqual(inventory.os.stat(path).st_dev, self.root.stat().st_dev)
+            self.assertNotEqual(inventory.os.stat(second).st_dev, self.root.stat().st_dev)
+            report = self.scan("outputs/**", "outputs/**/*.bin")
+        self.assertEqual(report["state"], "complete", report)
+        self.assertEqual(report["limitations"], [])
+        self.assertEqual(report["file_count"], 2)
+        self.assertEqual(report["hashed_files"], 2)
+        self.assertEqual({row["path"]: row["sha256"] for row in report["files"]},
+                         {"outputs/stage1/features.bin": hashlib.sha256(b"features").hexdigest(),
+                          "outputs/stage2/partial.bin": hashlib.sha256(b"partial").hexdigest()})
+
+    @unittest.skipUnless(supports_mount_identity(), "requires Linux descriptor mount identity")
+    def test_distinct_mount_ids_are_rejected_even_with_same_device_number(self):
+        good = self.write("outputs/ok.bin", b"ok")
+        foreign = self.write("outputs/mounted.bin", b"external file")
+        nested = self.write("outputs/mounted-dir/secret.bin", b"external directory")
+        blocked_inodes = {foreign.stat().st_ino, nested.parent.stat().st_ino}
+        self.assertEqual(good.stat().st_dev, foreign.stat().st_dev)
+        self.assertEqual(good.stat().st_dev, nested.parent.stat().st_dev)
+
+        # Simulate a bind mount or distinct mount on the same device. Do not
+        # need mount privileges; all descriptor operations remain real.
+        def mount_id(fd):
+            return 200 if os.fstat(fd).st_ino in blocked_inodes else 100
+
+        original_read = os.read
+        def read_checked(fd, count):
+            self.assertEqual(os.fstat(fd).st_ino, good.stat().st_ino,
+                             "must not read content on rejected mounts")
+            return original_read(fd, count)
+
+        with mock.patch.object(inventory, "_colabcola_inventory_mount_id", side_effect=mount_id), \
+             mock.patch.object(inventory.os, "read", side_effect=read_checked):
+            report = self.scan("outputs/**")
+        self.assertEqual(report["state"], "partial", report)
+        self.assertIn("mount_boundary", report["limitations"])
+        self.assertEqual([row["path"] for row in report["files"]], ["outputs/ok.bin"])
+        self.assertEqual(report["files"][0]["sha256"], hashlib.sha256(b"ok").hexdigest())
+
+    @unittest.skipUnless(supports_mount_identity(), "requires Linux descriptor mount identity")
+    def test_mount_identity_unavailable_does_not_relax_safety(self):
+        self.write("outputs/value.bin", b"must not read")
+        with mock.patch.object(inventory, "_colabcola_inventory_mount_id", return_value=None), \
+             mock.patch.object(inventory.os, "read", side_effect=AssertionError("unexpected content read")):
+            report = self.scan("outputs/**")
+        self.assertNotEqual(report["state"], "complete", report)
+        self.assertEqual(report["files"], [])
+        self.assertIn("mount_identity_unavailable", report["limitations"])
 
     def test_hash_budget_does_not_truncate_metadata_counts(self):
         self.write("outputs/large.bin", b"x" * 100)
