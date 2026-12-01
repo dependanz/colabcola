@@ -287,7 +287,8 @@ def verify(root, case, meta=None):
         staging = state["private_input_staging"][TARGET]
         saved["private_staging"] = staging
         if case == "G1":
-            return staging["state"] in ("published", "reused") and staging["confirmed_uploaded_bytes"] in (0, ASSET_BYTES)
+            return (staging["state"] == "published" and staging["confirmed_uploaded_bytes"] == ASSET_BYTES
+                    or staging["state"] == "reused" and staging["confirmed_uploaded_bytes"] == 0)
         earlier = load(root / "G1" / recipe_file(root, "G1").with_suffix(".run").name / "state.json")
         return (staging["state"] == "reused" and staging["confirmed_uploaded_bytes"] == 0
                 and state["private_input_receipts"][TARGET] == earlier["private_input_receipts"][TARGET])
@@ -389,7 +390,10 @@ def verify(root, case, meta=None):
               and "pip-packages" in stages and "pip-requirements-1" in stages)
         cache_gate = "not_requested"
     elif isinstance(cache, dict):
-        if case == "G2" and cache.get("state") == "miss" and cache.get("published") is True:
+        if (case == "G2" and cache.get("state") == "miss" and cache.get("published") is True
+                and type(cache.get("archive_bytes")) is int and 0 < cache["archive_bytes"] <= 4*1024**3
+                and isinstance(cache.get("key"), str) and len(cache["key"]) == 64
+                and "conda" in stages and "pip-requirements-1" in stages):
             cache_gate = "cold_published"
         elif case == "G3" and cache.get("state") == "hit" and cache.get("published") is False and stages == ["cache-restore"]:
             cache_gate = "warm_hit"
@@ -409,9 +413,9 @@ def verify(root, case, meta=None):
               "allocated_seconds": (next((row["time"] for row in state["events"] if row["event"] == "owned_runtime_released"), 0)
                                     - attempt.get("allocated_at", 0)) if attempt.get("allocated_at") else None}
     # Compare resolved distributions/conda records without absolute prefix fields.
-    resolved = {name: {"python": rec["facts"]["python"], "packages": rec["facts"]["packages"],
-                       "conda_packages": rec["facts"]["conda_packages"]}
-                for name, rec in saved.get("environments", {}).items()}
+    resolved = {name: {key: rec["facts"].get(key) for key in ("python", "packages", "conda_packages")}
+                for name, rec in saved.get("environments", {}).items()
+                if isinstance(rec.get("facts"), dict)}
     report = {"case": case, "functional_pass": all(checks.values()), "checks": checks, "errors": errors,
               "cache_gate": cache_gate, "job_id": plan["job_id"], "plan_sha256": plan_sha,
               "run_id": plan["run_id"], "allocation_id": attempt.get("allocation_id"),
@@ -419,7 +423,15 @@ def verify(root, case, meta=None):
               "output_recovery": summary.get("output_recovery"), "gpu": saved.get("gpu"),
               "resolved": resolved, "timing": timing}
     atomic(workspace / "integration-acceptance.json", report)
-    print(json.dumps(report, indent=2, sort_keys=True), flush=True)
+    # Keep terminal evidence compact while retaining full resolved-package and
+    # runtime-fingerprint data in the report for later exact comparisons.
+    display = {key: value for key, value in report.items() if key not in ("resolved", "gpu", "timing")}
+    display["gpu"] = {key: value for key, value in (report["gpu"] or {}).items() if key != "host"}
+    display["timing"] = {key: value for key, value in timing.items() if key not in ("steps", "cache")}
+    display["timing"]["cache"] = ({key: value for key, value in cache.items() if key != "runtime_fingerprint"}
+                                  if isinstance(cache, dict) else None)
+    display["evidence"] = str(workspace / "integration-acceptance.json")
+    print(json.dumps(display, indent=2, sort_keys=True), flush=True)
     require(report["functional_pass"], "functional acceptance incomplete; inspect retained evidence")
     print(case + " FUNCTIONAL ACCEPTANCE PASSED; cache gate: " + cache_gate, flush=True)
     return report
@@ -447,6 +459,7 @@ def comparison(root):
             and b["gpu"]["library_sha256"] == c["gpu"]["library_sha256"])
         result["cache_comparison"] = "compatible_hit" if compatibility else "not_established"
         matched_control = bool(compatibility and a["gpu"]["host"] == b["gpu"]["host"] == c["gpu"]["host"]
+                               and set(a["resolved"]) == {"prepare", "train"}
                                and a["resolved"] == b["resolved"] == c["resolved"])
         result["matched_uncached_control"] = matched_control
         if compatibility:
