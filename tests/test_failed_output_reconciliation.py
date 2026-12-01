@@ -330,6 +330,19 @@ class ReconciliationTests(unittest.TestCase):
         self.assertIn("at least 1 declared files", messages)
         self.assertIn("[[outputs.completed]]", messages)
 
+    def test_empty_partial_inventory_displays_unknown_with_specific_boundary_reason(self):
+        engine = self.monitored(groups=False)
+        self.final(inventory(state="partial", limitations=["unsafe_entry", "mount_boundary"]))
+        engine.advance()
+        summary, messages = self.report(engine.state, engine.plan)
+        report = summary["output_recovery"]
+        self.assertEqual(report["inventory_state"], "partial")
+        self.assertEqual(report["observed"], {"files": 0, "bytes": 0})
+        self.assertEqual(report["inventory_limitations"], ["mount_boundary", "unsafe_entry"])
+        self.assertIn("Excluded outputs: unknown; partial inventory", messages)
+        self.assertIn("inventory limitations: mount_boundary, unsafe_entry", messages)
+        self.assertNotIn("Not recovered as completed outputs: 0 files", messages)
+
     def test_unavailable_runtime_inventory_is_not_zero_discarded_outputs(self):
         engine = self.monitored(groups=False)
         self.final(inventory(state="unavailable", limitations=["finalization_budget"]))
