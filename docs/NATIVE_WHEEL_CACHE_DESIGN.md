@@ -1,6 +1,7 @@
 # Selective native-wheel cache design (#51)
 
-Status: M0 design / M1 storage implementation. Not yet enabled in recipes.
+Status: M0 design and M1 storage accepted; M2a compatibility/admission implemented,
+verification pending. Not yet enabled in recipes; M2b will add the wiring.
 Baseline: dev 9b675d28ba2b58d4ba0da5de048272ea720c32b8, integrated acceptance
 PR #56. Keep the original G1, G2 and G4 evidence intact.
 
@@ -116,6 +117,53 @@ library and computation in acceptance. No promise that arbitrary build scripts
 are hermetic or that every package/version constitutes a complete ABI identity.
 Do not claim reuse across source/job changes until a narrower build-input contract
 is designed and proved.
+
+### M2a implementation checkpoint
+
+The initial admission helper is separate from runtime dispatch:
+`src/colabcola/native_wheel_runtime.py`. This intentionally does not yet add
+`cached_builds` to the parser/schema or enable lookup/install. M2b must wire
+all required validation and fail closed on incompatible or corrupted wheels
+before any install. Do not accept an unused recipe option.
+
+- Verify the selected local source tree against every frozen member, including
+  exact bytes; reject symlinks, new/generated members and unexpected acquired
+  inputs inside that source directory. Limit selected source to 512 MiB and
+  20,000 files / 40,000 directory entries. Full job identity still binds other
+  source/data declarations; arbitrary local build scripts are trusted code,
+  not hermetic or sandboxed.
+- Extend exact host compatibility with the set of observed CPU vendor/family/
+  model/stepping/flags identities, not core count or processor IDs. Require
+  the flag intersection to agree with the existing runtime fingerprint.
+- A target-interpreter -I probe fingerprints the interpreter, SOABI/extension
+  suffix, compiler files, resolved distribution metadata (METADATA and
+  available WHEEL/RECORD/direct_url/INSTALLER) and PyTorch C++/CUDA ABI/config.
+  The conda inventory must carry exact package hashes; absent RECORD requires
+  identified conda ownership of the distribution metadata. A missing or
+  unsupported observation prevents cache reuse. Metadata and package hashes
+  do not rehash all installed framework binaries or establish hermeticity.
+- Require exact CUDA toolkit/torch CUDA match and explicit declared
+  TORCH_CUDA_ARCH_LIST when a selected CUDA environment includes torch.
+  Target GPU/driver and CPU identity are bound separately. Stable same-job
+  prefix is intentional. M2b should also use stable owned wheel staging
+  paths so earlier installed selected wheels do not introduce random
+  direct_url/RECORD metadata into later build identities.
+- Validate the compressed wheel limit (256 MiB), expanded limit (1 GiB),
+  maximum 20,000 ZIP entries, 16 MiB central directory, and 8 MiB metadata
+  members before admission. Reject unsafe/duplicate/colliding paths,
+  unsupported ZIP layouts, encrypted/link/special members, inconsistent
+  SHA-256 RECORD coverage, unsupported relocation destinations, non-x86_64
+  shared-object headers and wheels without native shared objects. Initially
+  only purelib/platlib .data destinations and unsigned SHA-256 RECORD are
+  supported. A separate -I tag probe uses the selected pip's vendored
+  packaging implementation to verify filename/distribution/version/tag
+  agreement and compatible platform tags; this does not import the wheel.
+  Actual native ELF load and numerical results require M4/M5.
+- These bounds and narrow wheel contract are initial engineering decisions,
+  not an assertion that all valid Python wheels are eligible. Unsupported
+  cached artifacts must not be installed. Do not silently promise support
+  for arbitrary source/build layouts.
+
 
 ## M3: prefix economics and measurement (planned)
 
