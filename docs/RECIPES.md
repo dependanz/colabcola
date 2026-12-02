@@ -464,6 +464,54 @@ Drive throughput. Local integration has been tested using simulated provisioning
 and Drive HTTP transport. Real Colab cold/warm acceptance is still pending.
 See [the cache design](ENVIRONMENT_CACHE_DESIGN.md).
 
+### Opt-in selective native-wheel caching
+
+For large environments, preserve a small explicitly selected local native
+package wheel rather than archive the entire Python/CUDA prefix:
+
+```toml
+[environments.train]
+python = "3.12"
+cuda = "12.8"
+
+[environments.train.pip]
+packages = ["torch==2.7.1+cu128"]
+no_build_isolation = true
+cached_builds = ["./native"]
+
+[environments.train.env]
+TORCH_CUDA_ARCH_LIST = "7.5"
+```
+
+The example also requires a compatible explicitly provisioned compiler, toolkit,
+PyTorch index and build backend in the named environment; see the CUDA section.
+The selected directory must be packaged, self-contained and contain setup.py
+or pyproject.toml. Up to eight distinct nonoverlapping local directories may
+be selected. Do not declare those same packages in ordinary pip packages or
+requirements, or combine this setting with `cache = true` in the same
+environment. Include every required build source file in the recipe's project
+selection. The entire frozen job participates in the conservative reuse key;
+changes to other job inputs can therefore cause a miss too.
+
+Ordinary dependencies still provision on each run. The selected package is
+built into one bounded native wheel using the target interpreter and existing
+build prerequisites, without pip dependency or index resolution. A matching
+private cache entry is checked for exact compatibility, size, SHA-256,
+archive/RECORD integrity, native library headers and interpreter tags, then
+installed without rebuilding. An already installed distribution is refused.
+Installed native bytes and dependency consistency are checked before workload
+execution. Incompatible/missing cache evidence causes a cold build within the
+remaining budget, not an unverified install. An install failure stops setup.
+Standalone notebooks build normally without accessing Drive. These caches may
+contain proprietary compiled code; use a private, owned, unshared Drive folder.
+
+The environment's `native_wheels` list reports per-build state, exact wheel
+and installed library identities, build, lookup, install, validation and
+publication timings. Initial support is for Linux x86-64 platform-specific
+native wheels within 256 MiB compressed / 1 GiB expanded bounds. The feature
+branch implementation is pending integrated acceptance; live CUDA cache
+performance is not yet established. See [the selective cache design](NATIVE_WHEEL_CACHE_DESIGN.md).
+
 ### CUDA toolkits and native builds
 
 Declare toolkit packages in the environment that builds or runs the extension.
