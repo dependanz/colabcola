@@ -190,6 +190,7 @@ def _controller_document(
             remote_inputs=bool(manifest.get("remote_inputs")),
             named_environments=bool(manifest.get("environments")),
             environment_cache=any(e.get("cache") is True for e in manifest.get("environments", {}).values()),
+            native_wheel_cache=any(e["pip"].get("cached_builds") for e in manifest.get("environments", {}).values()),
             durable_checkpoints=bool(manifest.get("durable_checkpoints")),
         )
     )
