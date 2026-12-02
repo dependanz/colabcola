@@ -1,11 +1,11 @@
-"""M2a: selective-wheel compatibility and admission helpers.
+"""Selective native-wheel admission and provisioning for named environments.
 
 Only standard-library code executes in the trusted control interpreter.
-The two probe strings run with the actual selected environment's Python -I,
-not the controller's interpreter. M2b must bind them to the managed launcher.
-No Drive capability is passed to a subprocess.
+The probe strings run with the actual selected environment's Python -I,
+not the controller's interpreter. No Drive capability enters a subprocess.
 """
 import base64
+import contextlib
 import csv
 import email.parser
 import hashlib
@@ -109,7 +109,7 @@ def _cc_native_source_target(source):
     return target
 
 
-def _cc_native_verify_source_tree(job_root, source, manifest, deadline):
+def _cc_native_verify_source_tree(job_root, source, manifest, deadline, *, copy_to=None):
     """Check the selected directory against frozen member bytes before lookup.
 
     Do not treat a generated build directory, symlink, or later acquired input
@@ -140,6 +140,10 @@ def _cc_native_verify_source_tree(job_root, source, manifest, deadline):
         for depth in range(target.count("/") + 2, len(parts)):
             directories.add("/".join(parts[:depth]))
             _cc_native_require(len(directories) <= 40_000, "native build source directory bound exceeded")
+    destination = pathlib.Path(copy_to) if copy_to is not None else None
+    if destination is not None:
+        destination.mkdir(exist_ok=False)
+        (destination / target).mkdir(parents=True)
     seen = set()
     stack = [selected]
     entries = 0
@@ -160,6 +164,8 @@ def _cc_native_verify_source_tree(job_root, source, manifest, deadline):
                                    "native build source contains a reparse point")
                 if stat.S_ISDIR(info.st_mode):
                     _cc_native_require(name in directories, "unexpected native build source directory")
+                    if destination is not None:
+                        (destination / name).mkdir(exist_ok=False)
                     stack.append(path)
                     continue
                 _cc_native_require(stat.S_ISREG(info.st_mode) and name in records and name not in seen,
@@ -182,12 +188,17 @@ def _cc_native_verify_source_tree(job_root, source, manifest, deadline):
                                            "native build source identity changed")
                     remaining = row["size"]
                     check = hashlib.sha256()
-                    while remaining:
-                        _cc_native_remaining(deadline)
-                        block = stream.read(min(remaining, _CC_NATIVE_BLOCK))
-                        _cc_native_require(bool(block), "native build source truncated")
-                        check.update(block)
-                        remaining -= len(block)
+                    output_path = destination / name if destination is not None else None
+                    with (output_path.open("xb") if output_path is not None
+                          else contextlib.nullcontext(None)) as output:
+                        while remaining:
+                            _cc_native_remaining(deadline)
+                            block = stream.read(min(remaining, _CC_NATIVE_BLOCK))
+                            _cc_native_require(bool(block), "native build source truncated")
+                            check.update(block)
+                            if output is not None:
+                                output.write(block)
+                            remaining -= len(block)
                     final = os.fstat(stream.fileno())
                     current = path.lstat()
                     _cc_native_require(not stream.read(1) and check.hexdigest() == row["sha256"]
@@ -197,10 +208,12 @@ def _cc_native_verify_source_tree(job_root, source, manifest, deadline):
                                        and _cc_native_file_identity(current) == _cc_native_file_identity(info)
                                        and current.st_ctime_ns == info.st_ctime_ns,
                                        "native build source bytes or identity changed")
+                    if output_path is not None:
+                        output_path.chmod(0o644 | (initial.st_mode & 0o111))
                 seen.add(name)
     _cc_native_require(seen == set(records), "native build source is missing frozen members")
     _cc_native_remaining(deadline)
-    return selected
+    return destination / target if destination is not None else selected
 
 
 def _cc_native_build_identity(name, source, manifest, runtime, cpu_models,
@@ -829,7 +842,7 @@ class NativeWheelCacheContext:
         wheel_dir = scratch / "wheel"
         wheel_dir.mkdir()
         try:
-            original = _cc_native_verify_source_tree(job_root, source, self.manifest, self.deadline)
+            _cc_native_verify_source_tree(job_root, source, self.manifest, self.deadline)
             info = tag = key = path = None
             cached = None
             if self.storage is None:
@@ -876,11 +889,8 @@ class NativeWheelCacheContext:
                 # Build from a verified, self-contained copy so pip's generated
                 # build/egg-info files do not mutate the immutable project tree.
                 build_root = scratch / "source"
-                target = _cc_native_source_target(source)
-                build_source = build_root / target
-                build_source.parent.mkdir(parents=True)
-                shutil.copytree(original, build_source, symlinks=True)
-                _cc_native_verify_source_tree(build_root, source, self.manifest, self.deadline)
+                build_source = _cc_native_verify_source_tree(job_root, source, self.manifest,
+                                                             self.deadline, copy_to=build_root)
                 build_start = time.monotonic()
                 self._call(descriptor, job_root, ["python", "-m", "pip", "wheel",
                            "--no-input", "--no-index", "--no-deps", "--no-cache-dir",
