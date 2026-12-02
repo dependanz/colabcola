@@ -1168,6 +1168,18 @@ def _native_wheel_build_seconds(value):
     return value
 
 
+def _native_wheel_stat_identity(info, *, cross_api=False, windows=None):
+    # Windows CPython path stat and descriptor fstat can expose different
+    # meanings for ctime. Compare creation time across those APIs, and retain
+    # ctime when comparing successive observations from the SAME API.
+    # See https://github.com/python/cpython/issues/157671.
+    windows = os.name == "nt" if windows is None else windows
+    stamp = getattr(info, "st_birthtime_ns", None) if windows and cross_api else info.st_ctime_ns
+    if stamp is None or not info.st_ino:
+        raise LifecycleError("native wheel source identity unavailable")
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, stamp)
+
+
 def _native_wheel_verify_source(source, wheel, deadline):
     import stat
     source = Path(source)
@@ -1175,8 +1187,6 @@ def _native_wheel_verify_source(source, wheel, deadline):
     def regular(info):
         return (stat.S_ISREG(info.st_mode) and
                 not (getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)))
-    def identity(info):
-        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     if source.name != wheel["filename"]:
         raise LifecycleError("native wheel source must be a matching regular file")
     before = source.lstat()
@@ -1185,7 +1195,8 @@ def _native_wheel_verify_source(source, wheel, deadline):
     with os.fdopen(os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) |
                           getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)), "rb") as stream:
         initial = os.fstat(stream.fileno())
-        if not regular(initial) or initial.st_size != wheel["bytes"] or identity(initial) != identity(before):
+        if (not regular(initial) or initial.st_size != wheel["bytes"]
+                or _native_wheel_stat_identity(initial, cross_api=True) != _native_wheel_stat_identity(before, cross_api=True)):
             raise LifecycleError("native wheel source size, type or identity differs")
         remaining = wheel["bytes"]
         check = hashlib.sha256()
@@ -1199,8 +1210,10 @@ def _native_wheel_verify_source(source, wheel, deadline):
         final = os.fstat(stream.fileno())
         current = source.lstat()
         if (stream.read(1) or check.hexdigest() != wheel["sha256"]
-                or not regular(current) or identity(final) != identity(initial)
-                or identity(current) != identity(initial)):
+                or not regular(current)
+                or _native_wheel_stat_identity(final) != _native_wheel_stat_identity(initial)
+                or _native_wheel_stat_identity(current) != _native_wheel_stat_identity(before)
+                or _native_wheel_stat_identity(current, cross_api=True) != _native_wheel_stat_identity(final, cross_api=True)):
             raise LifecycleError("native wheel source differs from verified identity")
     _private_asset_remaining(deadline)
 
@@ -1293,7 +1306,11 @@ class NativeWheelCacheStorage:
             commit = existing["commit"]
             if commit["wheel"] != wheel:
                 raise LifecycleError("native wheel build key already indexes a different artifact")
-            self.assets.inspect(identity, deadline, reference=commit["asset_reference"])
+            # Existing index metadata alone does not prove its wheel bytes
+            # remain readable. Reverify the complete payload before reuse.
+            with tempfile.TemporaryDirectory(prefix=".native-wheel-check-", dir=Path(source).parent) as tmp:
+                self.assets.restore(identity, Path(tmp) / wheel["filename"], deadline,
+                                    reference=commit["asset_reference"])
             return {"state": "already_published", "confirmed_uploaded_bytes": 0, **existing}
         asset = self.assets.ensure(source, identity, deadline)
         if asset["state"] == "reused":
