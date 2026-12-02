@@ -108,6 +108,85 @@ def _cc_native_source_target(source):
     return target
 
 
+def _cc_native_verify_source_tree(job_root, source, manifest, deadline):
+    """Check the selected directory against frozen member bytes before lookup.
+
+    Do not treat a generated build directory, symlink, or later acquired input
+    inside the source tree as a cacheable frozen member.
+    """
+    _cc_native_remaining(deadline)
+    target = _cc_native_source_target(source)
+    root = pathlib.Path(job_root).resolve(strict=True)
+    selected = root
+    for part in target.split("/"):
+        selected /= part
+        _cc_native_require(selected.is_dir() and not selected.is_symlink()
+                           and not (getattr(selected.lstat(), "st_file_attributes", 0)
+                                    & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)),
+                           "native build source is not a real packaged directory")
+    records = {row["path"]: row for row in manifest["files"] if row["path"].startswith(target + "/")}
+    _cc_native_require(0 < len(records) <= 20_000
+                       and all(type(row.get("size")) is int and row["size"] >= 0
+                               and _cc_native_digest(row.get("sha256")) for row in records.values())
+                       and sum(row["size"] for row in records.values()) <= 512 * 1024**2
+                       and any(name in records and records[name]["role"] == "source"
+                               for name in (target + "/setup.py", target + "/pyproject.toml")),
+                       "native build source has no bounded frozen identity")
+    seen = set()
+    stack = [selected]
+    entries = 0
+    while stack:
+        _cc_native_remaining(deadline)
+        with os.scandir(stack.pop()) as children:
+            for child in children:
+                _cc_native_remaining(deadline)
+                entries += 1
+                _cc_native_require(entries <= 40_000, "native build source tree exceeds its entry bound")
+                info = child.stat(follow_symlinks=False)
+                path = pathlib.Path(child.path)
+                name = path.relative_to(root).as_posix()
+                _cc_native_require(not (getattr(info, "st_file_attributes", 0)
+                                         & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)),
+                                   "native build source contains a reparse point")
+                if stat.S_ISDIR(info.st_mode):
+                    _cc_native_require(any(key.startswith(name + "/") for key in records),
+                                       "unexpected native build source directory")
+                    stack.append(path)
+                    continue
+                _cc_native_require(stat.S_ISREG(info.st_mode) and name in records and name not in seen,
+                                   "unexpected or unsafe native build source member")
+                row = records[name]
+                _cc_native_require(info.st_size == row["size"], "native build source size changed")
+                fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                             | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+                with os.fdopen(fd, "rb") as stream:
+                    initial = os.fstat(stream.fileno())
+                    _cc_native_require(_cc_native_regular(initial)
+                                       and _cc_native_file_identity(info) == _cc_native_file_identity(initial),
+                                       "native build source identity changed")
+                    remaining = row["size"]
+                    check = hashlib.sha256()
+                    while remaining:
+                        _cc_native_remaining(deadline)
+                        block = stream.read(min(remaining, _CC_NATIVE_BLOCK))
+                        _cc_native_require(bool(block), "native build source truncated")
+                        check.update(block)
+                        remaining -= len(block)
+                    final = os.fstat(stream.fileno())
+                    current = path.lstat()
+                    _cc_native_require(not stream.read(1) and check.hexdigest() == row["sha256"]
+                                       and _cc_native_regular(current)
+                                       and _cc_native_file_identity(final) == _cc_native_file_identity(initial)
+                                       and final.st_ctime_ns == initial.st_ctime_ns
+                                       and _cc_native_file_identity(current) == _cc_native_file_identity(info)
+                                       and current.st_ctime_ns == info.st_ctime_ns,
+                                       "native build source bytes or identity changed")
+                seen.add(name)
+    _cc_native_require(seen == set(records), "native build source is missing frozen members")
+    _cc_native_remaining(deadline)
+    return selected
+
+
 def _cc_native_build_identity(name, source, manifest, runtime, cpu_models,
                               descriptor, probe, conda_packages, implementation, previous_wheels=()):
     """Return conservative compatibility identity; do not use mutable run IDs.
