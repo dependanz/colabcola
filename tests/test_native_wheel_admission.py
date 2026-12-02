@@ -71,7 +71,12 @@ def wheel(path, files=None, *, record_change=None, extras=(), symlink=None):
                 info.external_attr = (stat.S_IFLNK | 0o777) << 16
                 archive.writestr(info, body)
             else:
-                archive.writestr(name, body)
+                # Force the actual archived spelling even on Windows, where
+                # ZipInfo normally normalizes a backslash before writing it.
+                info = zipfile.ZipInfo(name)
+                info.filename = name
+                info.compress_type = zipfile.ZIP_DEFLATED
+                archive.writestr(info, body)
         for name, body in extras:
             archive.writestr(name, body)
     return path
