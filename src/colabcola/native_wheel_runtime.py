@@ -11,7 +11,6 @@ import email.parser
 import hashlib
 import io
 import json
-import math
 import os
 import pathlib
 import re
@@ -246,9 +245,15 @@ import hashlib, importlib.metadata as metadata, json, os, pathlib, platform, re,
 from pip._vendor.packaging.utils import canonicalize_name
 
 prefix = pathlib.Path(sys.prefix).resolve()
+def inside(path, root):
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
 def within(path):
     path = pathlib.Path(path).resolve(strict=True)
-    if not path.is_relative_to(prefix):
+    if not inside(path, prefix):
         raise RuntimeError("dependency escaped selected environment")
     return path
 def filehash(path, maximum):
@@ -282,7 +287,7 @@ def conda_owners():
             continue
         for item in record.get("files", []):
             if isinstance(item, str) and item.endswith(".dist-info/METADATA"):
-                key = item.removesuffix("/METADATA")
+                key = item[:-len("/METADATA")]
                 if key in owners and owners[key] != sha:
                     raise RuntimeError("ambiguous conda distribution ownership")
                 owners[key] = sha
@@ -322,7 +327,7 @@ for label, variable, default in (("cc","CC","cc"), ("cxx","CXX","c++"), ("nvcc",
     path = shutil.which(words[0])
     if path:
         path = pathlib.Path(path).resolve(strict=True)
-        if not path.is_relative_to(prefix) and not path.is_relative_to(pathlib.Path("/usr/bin")):
+        if not inside(path, prefix) and not inside(path, pathlib.Path("/usr/bin")):
             raise RuntimeError("compiler escaped selected environment or system toolchain")
         compilers[label] = {"path": str(path), "sha256": filehash(path, 128*1024**2)}
 interpreter = within(sys.executable)
@@ -394,7 +399,10 @@ def _cc_native_verify_wheel(path, deadline, expected=None):
     _cc_native_require(len(path.name) <= 240
                        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*\.whl", path.name) is not None
                        and len(path.name[:-4].split("-")) in (5, 6)
-                       and all(path.name[:-4].split("-")), "invalid native wheel filename")
+                       and all(path.name[:-4].split("-"))
+                       and not re.fullmatch(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])",
+                                            path.name.split(".", 1)[0], re.I),
+                       "invalid native wheel filename")
     before = path.lstat()
     _cc_native_require(_cc_native_regular(before) and 0 < before.st_size <= _CC_NATIVE_WHEEL_BYTES,
                        "native wheel is not a bounded regular file")
@@ -405,6 +413,13 @@ def _cc_native_verify_wheel(path, deadline, expected=None):
         _cc_native_require(_cc_native_regular(initial)
                            and _cc_native_file_identity(initial) == _cc_native_file_identity(before),
                            "native wheel source identity changed")
+        if os.name == "nt":
+            _cc_native_require(getattr(before, "st_birthtime_ns", None) is not None
+                               and before.st_birthtime_ns == getattr(initial, "st_birthtime_ns", None),
+                               "native wheel source creation identity changed")
+        else:
+            _cc_native_require(before.st_ctime_ns == initial.st_ctime_ns,
+                               "native wheel source identity changed")
         sha = hashlib.sha256()
         count = 0
         while True:
@@ -482,10 +497,13 @@ def _cc_native_verify_wheel(path, deadline, expected=None):
                 _cc_native_require(projected.casefold() not in installed,
                                    "native wheel relocated member collision")
                 installed[projected.casefold()] = projected
+            implicit = {}
             for projected in installed.values():
                 parts = projected.split("/")
                 for length in range(1, len(parts)):
-                    _cc_native_require("/".join(parts[:length]).casefold() not in installed,
+                    parent = "/".join(parts[:length])
+                    previous = implicit.setdefault(parent.casefold(), parent)
+                    _cc_native_require(parent.casefold() not in installed and previous == parent,
                                        "native wheel relocated file/directory collision")
             for name in required:
                 _cc_native_require(members[name].file_size <= _CC_NATIVE_METADATA_BYTES,
@@ -565,7 +583,7 @@ value = json.loads(sys.argv[1])
 name, version, build, tags = parse_wheel_filename(value["filename"])
 metadata_tags = set().union(*(parse_tag(tag) for tag in value["tags"]))
 supported = set(sys_tags())
-root = value["dist_info"].removesuffix(".dist-info")
+root = value["dist_info"][:-len(".dist-info")]
 distribution, sep, root_version = root.rpartition("-")
 if (not sep or canonicalize_name(value["distribution"]) != name
         or canonicalize_name(distribution) != name
