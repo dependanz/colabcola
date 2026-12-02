@@ -1,7 +1,7 @@
 # Selective native-wheel cache design (#51)
 
-Status: M0 design and M1 storage accepted; M2a compatibility/admission implemented,
-verification pending. Not yet enabled in recipes; M2b will add the wiring.
+Status: M0, M1 and M2a accepted; M2b selective provisioning wired into recipes.
+M2b regression acceptance is pending.
 Baseline: dev 9b675d28ba2b58d4ba0da5de048272ea720c32b8, integrated acceptance
 PR #56. Keep the original G1, G2 and G4 evidence intact.
 
@@ -164,6 +164,41 @@ before any install. Do not accept an unused recipe option.
   cached artifacts must not be installed. Do not silently promise support
   for arbitrary source/build layouts.
 
+
+### M2b implementation checkpoint
+
+The `pip.cached_builds` field is now implemented on the feature branch. It
+accepts one to eight nonoverlapping packaged local source directories per
+environment and requires `no_build_isolation = true`. Whole-prefix cache and
+selective caching cannot be combined within one environment; separate named
+environments may choose separate modes. Ordinary pip packages and requirements
+and acquired inputs must not overlap the selected build source. Package
+sources must be self-contained within the selected directory. The selected
+package is not an ordinary pip dependency: existing dependencies, including
+compiler, framework, setuptools/wheel or another build backend, must be
+provided separately. An already-installed distribution is refused rather
+than overwritten.
+
+Build source bytes are copied to stable, owned staging while checking the
+frozen manifest, with bounded reads and deadline checks. The isolated pip
+wheel invocation uses --no-index, --no-deps, --no-build-isolation and
+--no-cache-dir; it must produce exactly one admitted native wheel. User build
+scripts remain trusted code, not a sandbox. Install the admitted wheel without
+index or dependency resolution, then verify installed native library SHA-256,
+version and distribution evidence in the selected interpreter and run pip
+check. Publish a cold wheel only after those checks. An optional lookup or
+admission failure before installation permits a cold build; an installation
+failure is fatal. Standalone execution builds and installs without any Drive
+lookup. A successful hit does not skip ordinary dependency provisioning.
+
+Reports retain state, key, exact wheel, installed native evidence, build,
+lookup, admission, install, validation and publication timings. The optional
+lookup (including compatibility probe) and publication operations are each
+bounded by 60 seconds and the remaining setup/workload reserve. Actual
+performance remains to be measured; no change to full-prefix limits yet.
+Local test rehearsal uses a real pip PEP 517 build and C compiler, the actual
+worker/storage/ZIP validation and extension import, but simulated conda
+inventory and fake Drive; it does not establish actual Colab CUDA reuse.
 
 ## M3: prefix economics and measurement (planned)
 
