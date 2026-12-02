@@ -16,6 +16,7 @@ import pathlib
 import re
 import stat
 import struct
+import shutil
 import time
 import zipfile
 
@@ -367,6 +368,7 @@ def filehash(path, maximum):
     return sha.hexdigest()
 def conda_owners():
     owners = {}
+    inventory = []
     root = prefix / "conda-meta"
     paths = list(root.glob("*.json"))
     if len(paths) > 8192:
@@ -377,6 +379,8 @@ def conda_owners():
             raise RuntimeError("conda metadata exceeded bound")
         record = json.loads(path.read_bytes())
         sha = record.get("sha256")
+        inventory.append({"name":record.get("name"),"version":record.get("version"),
+                          "build_string":record.get("build"),"sha256":sha})
         if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
             continue
         for item in record.get("files", []):
@@ -385,8 +389,8 @@ def conda_owners():
                 if key in owners and owners[key] != sha:
                     raise RuntimeError("ambiguous conda distribution ownership")
                 owners[key] = sha
-    return owners
-owners = conda_owners()
+    return owners, sorted(inventory, key=lambda row: json.dumps(row, sort_keys=True))
+owners, conda_packages = conda_owners()
 distributions = []
 seen = set()
 for dist in metadata.distributions():
@@ -429,7 +433,8 @@ value = {"schema":1, "prefix":str(prefix), "conda_prefix":os.environ.get("CONDA_
          "python":platform.python_version(), "implementation":sys.implementation.name,
          "soabi":sysconfig.get_config_var("SOABI"), "extension_suffix":sysconfig.get_config_var("EXT_SUFFIX"),
          "interpreter":{"path":str(interpreter),"sha256":filehash(interpreter,128*1024**2)},
-         "distributions":sorted(distributions,key=lambda x:x["name"]), "compilers":compilers}
+         "distributions":sorted(distributions,key=lambda x:x["name"]), "compilers":compilers,
+         "conda_packages":conda_packages}
 if "torch" in seen:
     import torch
     value["torch"] = {"version":str(torch.__version__),"cuda":torch.version.cuda,
@@ -614,6 +619,7 @@ def _cc_native_verify_wheel(path, deadline, expected=None):
             _cc_native_require(set(records) == set(members) and records[record_name] == ("", ""),
                                "native wheel RECORD coverage differs")
             native_members = 0
+            native_files = []
             for name, info in members.items():
                 _cc_native_remaining(deadline)
                 if name == record_name:
@@ -643,6 +649,9 @@ def _cc_native_verify_wheel(path, deadline, expected=None):
                                        and struct.unpack_from("<H", header, 16)[0] == 3,
                                        "native wheel contains a non-x86_64 shared object")
                     native_members += 1
+                    projected = ("/".join(name.split("/")[2:])
+                                 if name.startswith(root.removesuffix(".dist-info") + ".data/") else name)
+                    native_files.append({"path": projected, "bytes": observed, "sha256": check.hexdigest()})
             _cc_native_require(native_members > 0, "native wheel contains no x86_64 shared library")
             meta = email.parser.BytesParser().parsebytes(archive.read(members[root + "/METADATA"]))
             wheel = email.parser.BytesParser().parsebytes(archive.read(members[root + "/WHEEL"]))
@@ -652,7 +661,9 @@ def _cc_native_verify_wheel(path, deadline, expected=None):
                                and wheel.get_all("Wheel-Version", []) == ["1.0"],
                                "invalid native wheel metadata")
             metadata = {"distribution": names[0], "version": versions[0], "dist_info": root,
-                        "tags": tags, "native_members": native_members, "expanded_bytes": expanded,
+                        "tags": tags, "native_members": native_members,
+                        "native_files": sorted(native_files, key=lambda row: row["path"]),
+                        "expanded_bytes": expanded,
                         "entry_count": total_entries}
         final = os.fstat(stream.fileno())
         current = path.lstat()
@@ -670,6 +681,7 @@ def _cc_native_verify_wheel(path, deadline, expected=None):
 # an index reference). Use the installed pip's packaging implementation, so
 # the actual selected interpreter decides supported tags and version syntax.
 _CC_NATIVE_TAG_PROBE = r'''
+import importlib.metadata as metadata
 import json, sys
 from pip._vendor.packaging.tags import parse_tag, sys_tags
 from pip._vendor.packaging.utils import canonicalize_name, parse_wheel_filename
@@ -686,6 +698,245 @@ if (not sep or canonicalize_name(value["distribution"]) != name
         or metadata_tags != tags or any(tag.platform == "any" for tag in tags)
         or not (tags & supported)):
     raise RuntimeError("native wheel filename, metadata or target interpreter tags disagree")
-print(json.dumps({"distribution":str(name),"version":str(version),
+try:
+    metadata.distribution(str(name))
+except metadata.PackageNotFoundError:
+    installed = False
+else:
+    installed = True
+print(json.dumps({"distribution":str(name),"version":str(version),"already_installed":installed,
                   "compatible_tags":sorted(str(tag) for tag in tags & supported)},sort_keys=True))
 '''
+
+
+# Verify actual installed native bytes after pip returns. This script executes
+# in the selected interpreter, not in the trusted notebook control process.
+_CC_NATIVE_INSTALL_PROBE = r'''
+import hashlib, importlib.metadata as metadata, json, pathlib, sys
+from pip._vendor.packaging.utils import canonicalize_name
+from pip._vendor.packaging.version import Version
+expected = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+prefix = pathlib.Path(sys.prefix).resolve()
+dist = metadata.distribution(expected["distribution"])
+if (canonicalize_name(dist.metadata["Name"]) != expected["distribution"]
+        or Version(dist.version) != Version(expected["version"])):
+    raise RuntimeError("installed native wheel distribution identity differs")
+files = {str(item).replace("\\", "/") for item in (dist.files or ())}
+observed = []
+for record in expected["native_files"]:
+    name = record["path"]
+    if name not in files:
+        raise RuntimeError("installed native library missing from distribution RECORD")
+    path = pathlib.Path(dist.locate_file(name))
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("installed native library is not a regular file")
+    path = path.resolve(strict=True)
+    path.relative_to(prefix)
+    if path.stat().st_size != record["bytes"]:
+        raise RuntimeError("installed native library size differs")
+    sha = hashlib.sha256()
+    total = 0
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024*1024), b""):
+            total += len(block)
+            if total > record["bytes"]:
+                raise RuntimeError("installed native library grew")
+            sha.update(block)
+    if total != record["bytes"] or sha.hexdigest() != record["sha256"]:
+        raise RuntimeError("installed native library hash differs")
+    observed.append({"path":name,"bytes":total,"sha256":sha.hexdigest()})
+print(json.dumps({"distribution":expected["distribution"],"version":expected["version"],
+                  "native_files":observed},sort_keys=True))
+'''
+
+
+class NativeWheelCacheContext:
+    """Provision explicitly selected frozen local native packages.
+
+    Inject the existing activated-command and bounded subprocess helpers.
+    Optional cache failures are handled before install; failures once pip
+    installation begins are fatal. No Drive capability crosses the subprocess
+    boundary. The same code builds without storage in standalone notebooks.
+    """
+    def __init__(self, storage, manifest, implementation, hardware, deadline,
+                 workload_reserve, *, fingerprint, command, run, scratch_root):
+        self.storage = storage
+        self.manifest, self.implementation, self.hardware = manifest, implementation, hardware
+        self.deadline, self.workload_reserve = deadline, workload_reserve
+        self.fingerprint, self.command, self.run = fingerprint, command, run
+        self.root = pathlib.Path(scratch_root)
+        self.runtime = None
+        self.cpu_models = None
+
+    def _optional_deadline(self, lookup):
+        now = time.time()
+        remaining = self.deadline - now - self.workload_reserve
+        budget = remaining / 2 if lookup else remaining
+        if budget < 5:
+            raise TimeoutError("insufficient time for optional native wheel cache operation")
+        return now + min(60, budget)
+
+    def _call(self, descriptor, job_root, argv, deadline, log_path, label, *, capture=False, timeout=1200):
+        command, env = self.command(descriptor, argv, job_root)
+        return self.run(command, cwd=job_root, env=env, deadline=deadline,
+                        timeout=timeout, log_path=log_path, label=label, capture=capture)
+
+    def _probe(self, descriptor, job_root, script, args, deadline, log_path, label):
+        output = self._call(descriptor, job_root, ["python", "-I", "-c", script, *args],
+                            deadline, log_path, label, capture=True, timeout=120)
+        try:
+            value = json.loads(output.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            raise NativeWheelAdmissionError("native wheel probe produced invalid evidence") from None
+        _cc_native_require(isinstance(value, dict), "native wheel probe evidence is not an object")
+        return value
+
+    def _identity(self, descriptor, source, job_root, deadline, log_path, prior):
+        if self.runtime is None:
+            self.runtime = self.fingerprint(self.manifest["resources"], self.hardware, deadline)
+            with open("/proc/cpuinfo", encoding="ascii", errors="replace") as stream:
+                self.cpu_models = _cc_native_cpu_models(stream.read(4*1024**2 + 1))
+        probe = self._probe(descriptor, job_root, _CC_NATIVE_BUILD_PROBE, [], deadline, log_path,
+                            "native wheel build dependency identity")
+        conda_packages = probe.pop("conda_packages", None)
+        identity = _cc_native_build_identity(descriptor["name"], source, self.manifest,
+                                              self.runtime, self.cpu_models, descriptor, probe,
+                                              conda_packages, self.implementation, prior)
+        return _cc_native_key_digest(identity)
+
+    def _admit(self, descriptor, job_root, path, deadline, log_path, expected=None):
+        info = _cc_native_verify_wheel(path, deadline, expected)
+        public = {name: info[name] for name in ("filename", "distribution", "version", "dist_info", "tags")}
+        tag = self._probe(descriptor, job_root, _CC_NATIVE_TAG_PROBE,
+                          [_cc_native_json(public).decode("ascii")], deadline, log_path,
+                          "native wheel target interpreter tags")
+        _cc_native_require(isinstance(tag.get("distribution"), str) and isinstance(tag.get("version"), str)
+                           and isinstance(tag.get("compatible_tags"), list) and bool(tag["compatible_tags"])
+                           and tag.get("already_installed") is False,
+                           "native wheel targets an already installed distribution or incompatible interpreter")
+        return info, tag
+
+    def provision(self, descriptor, source, index, job_root, log_path, report, prior):
+        """One selected package; report updated in place for failed-stage evidence."""
+        started = time.monotonic()
+        report.update(source=source, state="bypass", built=False, published=False)
+        scratch = self.root / descriptor["name"] / str(index)
+        # The environment root is recreated for each fresh execution. Never
+        # overwrite an existing staging path; keep the path stable across runs
+        # so pip's direct_url metadata is not randomized between selected builds.
+        scratch.parent.mkdir(parents=True, exist_ok=True)
+        scratch.mkdir(exist_ok=False)
+        wheel_dir = scratch / "wheel"
+        wheel_dir.mkdir()
+        try:
+            original = _cc_native_verify_source_tree(job_root, source, self.manifest, self.deadline)
+            info = tag = key = path = None
+            cached = None
+            if self.storage is None:
+                report["reason"] = "managed_native_wheel_storage_unavailable"
+            else:
+                lookup_start = time.monotonic()
+                try:
+                    optional = self._optional_deadline(True)
+                    key = self._identity(descriptor, source, job_root, optional, log_path, prior)
+                    report.update(key=key, state="miss", runtime_fingerprint=self.runtime,
+                                  identity_seconds=time.monotonic() - lookup_start)
+                    transfer = time.monotonic()
+                    try:
+                        cached = self.storage.restore(key, wheel_dir, optional)
+                    finally:
+                        report["lookup_download_seconds"] = time.monotonic() - transfer
+                    if cached is not None:
+                        commit = cached["commit"]
+                        _cc_native_require(cached["state"] == "restored" and commit["key"] == key,
+                                           "native wheel restoration key differs")
+                        expected = commit["wheel"]
+                        name = expected["filename"]
+                        _cc_native_require(isinstance(name, str) and pathlib.PurePosixPath(name).name == name
+                                           and "\\" not in name and ":" not in name,
+                                           "unsafe restored native wheel basename")
+                        path = wheel_dir / name
+                        _cc_native_require(list(wheel_dir.iterdir()) == [path],
+                                           "unexpected native wheel restoration files")
+                        validation = time.monotonic()
+                        info, tag = self._admit(descriptor, job_root, path, optional, log_path, expected)
+                        report["admission_seconds"] = time.monotonic() - validation
+                        report["cold_build_seconds"] = commit["build_seconds"]
+                except Exception as exc:
+                    # Optional failure before ANY install. Never report raw
+                    # storage or subprocess exceptions (may contain private paths).
+                    report.update(state="rebuild" if key else "bypass", reason=type(exc).__name__)
+                    info = tag = path = cached = None
+                    shutil.rmtree(wheel_dir)
+                    wheel_dir.mkdir()
+                finally:
+                    report["lookup_total_seconds"] = time.monotonic() - lookup_start
+
+            if info is None:
+                # Build from a verified, self-contained copy so pip's generated
+                # build/egg-info files do not mutate the immutable project tree.
+                build_root = scratch / "source"
+                target = _cc_native_source_target(source)
+                build_source = build_root / target
+                build_source.parent.mkdir(parents=True)
+                shutil.copytree(original, build_source, symlinks=True)
+                _cc_native_verify_source_tree(build_root, source, self.manifest, self.deadline)
+                build_start = time.monotonic()
+                self._call(descriptor, job_root, ["python", "-m", "pip", "wheel",
+                           "--no-input", "--no-index", "--no-deps", "--no-cache-dir",
+                           "--no-build-isolation", "--wheel-dir", str(wheel_dir), str(build_source)],
+                           self.deadline, log_path, "build selected native wheel: " + source)
+                report.update(built=True, wheel_build_seconds=time.monotonic() - build_start)
+                candidates = list(wheel_dir.iterdir())
+                _cc_native_require(len(candidates) == 1, "native build must produce exactly one wheel")
+                path = candidates[0]
+                validation = time.monotonic()
+                info, tag = self._admit(descriptor, job_root, path, self.deadline, log_path)
+                report["admission_seconds"] = time.monotonic() - validation
+
+            wheel = {name: info[name] for name in ("filename", "bytes", "sha256")}
+            report["wheel"] = wheel
+            # At this point only the admitted exact bytes can reach pip. Do not
+            # handle install/validation failure as a cache miss; prefix may have
+            # been partially modified.
+            install_start = time.monotonic()
+            self._call(descriptor, job_root, ["python", "-m", "pip", "install", "--no-input",
+                       "--no-index", "--no-deps", "--no-cache-dir", str(path)],
+                       self.deadline, log_path, "install verified native wheel")
+            report["install_seconds"] = time.monotonic() - install_start
+            validation = time.monotonic()
+            proof = scratch / "installed-proof.json"
+            expected = {"distribution": tag["distribution"], "version": tag["version"],
+                        "native_files": info["native_files"]}
+            with proof.open("xb") as stream:
+                stream.write(_cc_native_json(expected))
+            observed = self._probe(descriptor, job_root, _CC_NATIVE_INSTALL_PROBE, [str(proof)],
+                                   self.deadline, log_path, "verify installed native wheel bytes")
+            _cc_native_require(observed == expected, "installed native wheel evidence differs")
+            self._call(descriptor, job_root, ["python", "-m", "pip", "check"], self.deadline,
+                       log_path, "check native wheel dependencies", timeout=120)
+            report.update(installed=observed, validation_seconds=time.monotonic() - validation)
+            if cached is not None:
+                report["state"] = "hit"
+            elif key is not None:
+                publication_start = time.monotonic()
+                try:
+                    optional = self._optional_deadline(False)
+                    receipt = self.storage.publish(key, path, wheel, report["wheel_build_seconds"], optional)
+                    _cc_native_require(receipt["state"] in ("published", "already_published")
+                                       and receipt["commit"]["key"] == key and receipt["commit"]["wheel"] == wheel,
+                                       "native wheel publication evidence differs")
+                    report.update(published=receipt["state"] == "published",
+                                  publication_state=receipt["state"],
+                                  confirmed_uploaded_bytes=receipt["confirmed_uploaded_bytes"])
+                except Exception as exc:
+                    report["publish_error"] = type(exc).__name__
+                finally:
+                    report["publish_seconds"] = time.monotonic() - publication_start
+            return wheel
+        except BaseException:
+            report["state"] = "failed"
+            raise
+        finally:
+            report["elapsed_seconds"] = time.monotonic() - started
+            shutil.rmtree(scratch)
