@@ -13,9 +13,9 @@ import time
 import threading
 
 try:
-    from .lifecycle_io import DriveStore, LifecycleError, atomic, digest, encoded, publish, read_regular, recover, publish_files, safe_file, verified_inputs, INPUT_BYTES, EnvironmentCacheStorage, PrivateAssetStorage, private_input_receipts, private_input_disk_requirements, workload_execution_record, WORKLOAD_EXECUTION_MEMBER
+    from .lifecycle_io import DriveStore, LifecycleError, atomic, digest, encoded, publish, read_regular, recover, publish_files, safe_file, verified_inputs, INPUT_BYTES, EnvironmentCacheStorage, NativeWheelCacheStorage, PrivateAssetStorage, private_input_receipts, private_input_disk_requirements, workload_execution_record, WORKLOAD_EXECUTION_MEMBER
 except ImportError:
-    from lifecycle_io import DriveStore, LifecycleError, atomic, digest, encoded, publish, read_regular, recover, publish_files, safe_file, verified_inputs, INPUT_BYTES, EnvironmentCacheStorage, PrivateAssetStorage, private_input_receipts, private_input_disk_requirements, workload_execution_record, WORKLOAD_EXECUTION_MEMBER
+    from lifecycle_io import DriveStore, LifecycleError, atomic, digest, encoded, publish, read_regular, recover, publish_files, safe_file, verified_inputs, INPUT_BYTES, EnvironmentCacheStorage, NativeWheelCacheStorage, PrivateAssetStorage, private_input_receipts, private_input_disk_requirements, workload_execution_record, WORKLOAD_EXECUTION_MEMBER
 
 
 class AuthorizationEvidence:
@@ -331,6 +331,8 @@ def execute_notebook(config_path):
         namespace["COLABCOLA_EXECUTION_JOURNAL"] = journal
     if config.get("parent"):
         namespace["COLABCOLA_ENVIRONMENT_CACHE_STORAGE"] = EnvironmentCacheStorage(
+            config["parent"], token_reader(root))
+        namespace["COLABCOLA_NATIVE_WHEEL_CACHE_STORAGE"] = NativeWheelCacheStorage(
             config["parent"], token_reader(root))
     if config.get("private_inputs"):
         storage = PrivateAssetStorage(config["parent"], token_reader(root))
