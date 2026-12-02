@@ -149,8 +149,10 @@ def _cc_native_verify_source_tree(job_root, source, manifest, deadline):
                 _cc_native_remaining(deadline)
                 entries += 1
                 _cc_native_require(entries <= 40_000, "native build source tree exceeds its entry bound")
-                info = child.stat(follow_symlinks=False)
                 path = pathlib.Path(child.path)
+                # Windows DirEntry.stat may omit st_dev/st_ino. Use the
+                # same path-stat API as the subsequent identity check.
+                info = path.lstat()
                 name = path.relative_to(root).as_posix()
                 _cc_native_require(not (getattr(info, "st_file_attributes", 0)
                                          & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)),
@@ -170,6 +172,13 @@ def _cc_native_verify_source_tree(job_root, source, manifest, deadline):
                     _cc_native_require(_cc_native_regular(initial)
                                        and _cc_native_file_identity(info) == _cc_native_file_identity(initial),
                                        "native build source identity changed")
+                    if os.name == "nt":
+                        _cc_native_require(getattr(info, "st_birthtime_ns", None) is not None
+                                           and info.st_birthtime_ns == getattr(initial, "st_birthtime_ns", None),
+                                           "native build source creation identity changed")
+                    else:
+                        _cc_native_require(info.st_ctime_ns == initial.st_ctime_ns,
+                                           "native build source identity changed")
                     remaining = row["size"]
                     check = hashlib.sha256()
                     while remaining:
@@ -469,6 +478,7 @@ def _cc_native_regular(info):
 
 def _cc_native_file_identity(info):
     # Compare same-API timestamps separately on Windows (see M1).
+    _cc_native_require(bool(info.st_ino), "native wheel filesystem identity unavailable")
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
 
 
