@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from colabcola import lifecycle_io as lio
@@ -202,6 +203,39 @@ class NativeWheelCacheStorageTests(unittest.TestCase):
         with self.assertRaisesRegex(lio.LifecycleError, "matching regular file"):
             self.publish()
         self.assertFalse(self.drive.events)
+
+    def test_windows_ctime_semantics_preserve_object_and_mutation_checks(self):
+        fields = dict(st_dev=10, st_ino=25, st_size=195, st_mtime_ns=200,
+                      st_birthtime_ns=100)
+        path = SimpleNamespace(**fields, st_ctime_ns=100)
+        descriptor = SimpleNamespace(**fields, st_ctime_ns=201)
+        identity = lio._native_wheel_stat_identity
+        self.assertEqual(identity(path, cross_api=True, windows=True),
+                         identity(descriptor, cross_api=True, windows=True))
+        self.assertNotEqual(identity(path, cross_api=True, windows=False),
+                            identity(descriptor, cross_api=True, windows=False))
+        for key, value in (("st_dev", 11), ("st_ino", 26), ("st_size", 196),
+                           ("st_mtime_ns", 201), ("st_birthtime_ns", 101)):
+            with self.subTest(key=key):
+                changed = SimpleNamespace(**{**vars(descriptor), key: value})
+                self.assertNotEqual(identity(path, cross_api=True, windows=True),
+                                    identity(changed, cross_api=True, windows=True))
+        changed = SimpleNamespace(**{**vars(descriptor), "st_ctime_ns": 202})
+        self.assertNotEqual(identity(descriptor, windows=True), identity(changed, windows=True))
+        with self.assertRaisesRegex(lio.LifecycleError, "identity unavailable"):
+            identity(SimpleNamespace(**{**vars(descriptor), "st_birthtime_ns": None}),
+                     cross_api=True, windows=True)
+
+    def test_existing_index_with_corrupt_payload_cannot_claim_reuse(self):
+        row = self.publish()
+        asset = self.storage().assets.inspect(
+            {"bytes": self.wheel["bytes"], "sha256": self.wheel["sha256"]},
+            self.deadline, reference=row["commit"]["asset_reference"])
+        self.drive.corrupt.add(asset["commit"]["chunks"][0]["id"])
+        before = len(self.drive.events)
+        with self.assertRaises(lio.LifecycleError):
+            self.publish()
+        self.assertFalse(any(e[0] == "put" for e in self.drive.events[before:]))
 
     def test_shared_or_foreign_catalogue_refused_before_payload_read(self):
         self.publish()
