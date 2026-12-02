@@ -132,6 +132,13 @@ def _cc_native_verify_source_tree(job_root, source, manifest, deadline):
                        and any(name in records and records[name]["role"] == "source"
                                for name in (target + "/setup.py", target + "/pyproject.toml")),
                        "native build source has no bounded frozen identity")
+    directories = set()
+    for name in records:
+        _cc_native_remaining(deadline)
+        parts = name.split("/")
+        for depth in range(target.count("/") + 2, len(parts)):
+            directories.add("/".join(parts[:depth]))
+            _cc_native_require(len(directories) <= 40_000, "native build source directory bound exceeded")
     seen = set()
     stack = [selected]
     entries = 0
@@ -149,8 +156,7 @@ def _cc_native_verify_source_tree(job_root, source, manifest, deadline):
                                          & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)),
                                    "native build source contains a reparse point")
                 if stat.S_ISDIR(info.st_mode):
-                    _cc_native_require(any(key.startswith(name + "/") for key in records),
-                                       "unexpected native build source directory")
+                    _cc_native_require(name in directories, "unexpected native build source directory")
                     stack.append(path)
                     continue
                 _cc_native_require(stat.S_ISREG(info.st_mode) and name in records and name not in seen,
