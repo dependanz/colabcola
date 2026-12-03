@@ -8,12 +8,16 @@ import os
 from pathlib import Path
 import uuid
 
-from .lifecycle_io import LifecycleError, atomic, digest, verified_inputs
+from .lifecycle_io import LifecycleError, RuntimeStatusUnavailable, atomic, digest, verified_inputs
 from ._version import __version__
 
 SCOPES = ["openid", "https://www.googleapis.com/auth/userinfo.email",
           "https://www.googleapis.com/auth/colaboratory"]
 UPSTREAM_COMMIT = "79cd126383e72b1e911f20b7030e4247f7861704"
+
+
+class OwnedKernelAbsent(LifecycleError):
+    """An authenticated kernel listing has no entry for the owned kernel."""
 
 
 class AuthorizationScopeError(LifecycleError):
@@ -209,23 +213,31 @@ class GoogleProvider:
         from ._vendor.colab_cli.state import SessionState
         assignment = self.lookup(endpoint)
         if assignment is None:
-            raise LifecycleError("owned runtime is absent")
+            raise RuntimeStatusUnavailable("owned runtime is absent", signal="assignment_unavailable")
         info = assignment.runtime_proxy_info
         return SessionState(name="colabcola", endpoint=endpoint, token=info.token, url=info.url)
 
     def _contents(self, session, method, path, payload=None):
         import requests
         from urllib.parse import quote
-        response = requests.request(
-            method, session.url.rstrip("/") + "/api/contents/" + quote(path.strip("/"), safe="/"),
-            params={"authuser": "0", "colab-runtime-proxy-token": session.token,
-                    **({"content": "1"} if method == "GET" else {})},
-            headers={"X-Colab-Runtime-Proxy-Token": session.token},
-            json=payload, timeout=(10, 40))
+        try:
+            response = requests.request(
+                method, session.url.rstrip("/") + "/api/contents/" + quote(path.strip("/"), safe="/"),
+                params={"authuser": "0", "colab-runtime-proxy-token": session.token,
+                        **({"content": "1"} if method == "GET" else {})},
+                headers={"X-Colab-Runtime-Proxy-Token": session.token},
+                json=payload, timeout=(10, 40))
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            raise RuntimeStatusUnavailable("runtime transfer unavailable: " + type(exc).__name__) from None
         if response.status_code == 404:
             raise FileNotFoundError(path)
         if response.status_code >= 400:
-            raise LifecycleError(f"runtime transfer HTTP {response.status_code}")
+            code = response.status_code
+            if code in (408, 500, 502, 503, 504):
+                raise RuntimeStatusUnavailable(f"runtime transfer HTTP {code}")
+            if code in (401, 403, 429):
+                raise RuntimeStatusUnavailable(f"runtime transfer HTTP {code}", signal="runtime_access_unavailable")
+            raise LifecycleError(f"runtime transfer HTTP {code}")
         return response.json()
 
     def _upload(self, session, path, body):
@@ -282,15 +294,23 @@ class GoogleProvider:
 
     def _kernel(self, session, kernel_id=None):
         import requests
-        response = requests.get(session.url.rstrip("/") + "/api/kernels",
-            params={"colab-runtime-proxy-token": session.token},
-            headers={"X-Colab-Runtime-Proxy-Token": session.token},timeout=(10,40))
+        try:
+            response = requests.get(session.url.rstrip("/") + "/api/kernels",
+                params={"colab-runtime-proxy-token": session.token},
+                headers={"X-Colab-Runtime-Proxy-Token": session.token},timeout=(10,40))
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            raise RuntimeStatusUnavailable("runtime kernel listing unavailable: " + type(exc).__name__) from None
         if response.status_code >= 400:
-            raise LifecycleError(f"runtime kernel listing HTTP {response.status_code}")
+            code = response.status_code
+            if code in (408, 500, 502, 503, 504):
+                raise RuntimeStatusUnavailable(f"runtime kernel listing HTTP {code}")
+            if code in (401, 403, 429):
+                raise RuntimeStatusUnavailable(f"runtime kernel listing HTTP {code}", signal="runtime_access_unavailable")
+            raise LifecycleError(f"runtime kernel listing HTTP {code}")
         kernels = response.json()
         kernel = next((k for k in kernels if kernel_id is None or k["id"] == kernel_id), None)
         if kernel is None:
-            raise LifecycleError("owned workload kernel is absent;no replacement allowed")
+            raise OwnedKernelAbsent("owned workload kernel is absent;no replacement allowed")
         return kernel
 
     def _execution_identity(self, plan, attempt, kernel_id):
@@ -330,11 +350,17 @@ class GoogleProvider:
             self._upload(session, remote.lstrip("/") + "/" + name, body)
         configuration = {key: plan[key] for key in
                          ("run_id", "job_id", "parent", "checkpoint_pattern", "log_patterns", "files")}
-        for key in ("artifact_groups", "artifact_output_rules", "hardware_policy", "gpu"):
+        for key in ("artifact_groups", "artifact_output_rules", "hardware_policy", "gpu",
+                    "finalization_reserve_seconds", "workload_timeout_seconds"):
             if key in plan:
                 configuration[key] = plan[key]
         if plan.get("input_transport") == "drive_chunks":
             configuration["input_snapshot"] = attempt["input_snapshot"]
+        if plan.get("private_inputs"):
+            from .lifecycle_io import private_input_receipts
+            configuration["private_inputs"] = plan["private_inputs"]
+            configuration["private_input_receipts"] = private_input_receipts(
+                plan["private_inputs"], attempt.get("private_input_receipts"))
         if plan.get("authorization_policy") == "renewable-v1":
             configuration["authorization_policy"] = "renewable-v1"
         configuration.update(attempt=attempt["number"], deadline=attempt["deadline"],
@@ -383,22 +409,58 @@ class GoogleProvider:
             intent = self._json_file(session, remote + "/kernel-request.json")
             record = receipt or intent
             if not record:
+                if (observed.get("attempt") == attempt["number"]
+                        and observed.get("state") in ("failed", "persistence_failed")):
+                    # An explicit terminal status from the exact owned attempt
+                    # is sufficient to stop it, even when both execution
+                    # artifacts are gone. Never invent a kernel exception,
+                    # replay the workload, or treat a *running* missing
+                    # receipt as evidence of death.
+                    observed["kernel_execution"] = {
+                        "mode": "kernel-v1", "request_state": "receipt_missing",
+                        "worker_execution_state": "unknown"}
+                    return observed
                 raise LifecycleError("owned workload execution receipt missing")
             identity = self._execution_identity(plan, attempt, record.get("kernel_id"))
             if (any(record.get(k) != v for k,v in identity.items())
                     or intent is None or any(intent.get(k) != v for k,v in identity.items())):
                 raise LifecycleError("workload execution identity mismatch")
-            kernel = self._kernel(session, record["kernel_id"])
-            connection = self._workload_connection(endpoint, session, kernel["id"])
             try:
-                evidence = connection.poll()
-            except LifecycleError:
-                connection.close()
-                self._workloads.pop(endpoint, None)
+                kernel = self._kernel(session, record["kernel_id"])
+            except OwnedKernelAbsent:
+                kernel = None
+            if kernel is None:
+                # Listing says the exact owned kernel is absent. Preserve this
+                # observation without treating a single lookup as permission
+                # to release/replace the runtime.
+                evidence = {"mode": "kernel-v1", "kernel_id": record["kernel_id"],
+                            "request_state": "kernel_absent"}
+            else:
                 connection = self._workload_connection(endpoint, session, kernel["id"])
-                evidence = connection.poll()  # Reattach only;never send execute again.
-            observed["kernel_execution"] = {**evidence,"execution_state":kernel.get("execution_state"),
-                "worker_execution_state":(receipt or {}).get("state", "submitted")}
+                try:
+                    evidence = connection.poll()
+                except LifecycleError:
+                    connection.close()
+                    self._workloads.pop(endpoint, None)
+                    connection = self._workload_connection(endpoint, session, kernel["id"])
+                    evidence = connection.poll()  # Reattach only;never send execute again.
+            # The in-kernel worker already wrote these fields to its owned
+            # receipt. Keep bounded diagnostics after checking run identity;
+            # arbitrary error messages and traceback text remain excluded.
+            from .lifecycle_kernel import sanitized_exception_class
+            receipt_diagnostics = {}
+            if receipt is not None:
+                error_type = sanitized_exception_class(receipt.get("error_type"))
+                if error_type is not None:
+                    receipt_diagnostics["worker_error_type"] = error_type
+                finished_at = receipt.get("finished_at")
+                if (type(finished_at) in (int, float)
+                        and 0 < finished_at < 253402300800):
+                    receipt_diagnostics["worker_finished_at"] = finished_at
+            observed["kernel_execution"] = {**evidence,
+                "execution_state": kernel.get("execution_state") if kernel is not None else "absent",
+                "worker_execution_state":(receipt or {}).get("state", "submitted"),
+                **receipt_diagnostics}
         return observed
 
 

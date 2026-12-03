@@ -79,7 +79,9 @@ def build_bundle(invocation: JobInvocation) -> Bundle:
     """Compile one validated invocation into a deterministic in-memory bundle."""
 
     expanded = _expand_payload(invocation.spec)
+    _reject_private_input_conflicts(invocation.spec, expanded)
     _validate_runtime_targets(invocation.spec, expanded)
+    _validate_environment_targets(invocation.spec, expanded)
     _reject_remote_input_conflicts(invocation.spec, expanded)
     archive_bytes, records = _write_archive(expanded)
     bundle_warnings = archive_size_warnings(
@@ -203,6 +205,80 @@ def verify_bundle(bundle: Bundle) -> None:
         raise
     except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
         raise BundleError(f"archive is not a valid deterministic ZIP: {exc}") from exc
+
+
+def _validate_environment_targets(spec, expanded):
+    if not spec.environments:
+        return
+    from .environments import (REQUIREMENT_FILE_BYTES, requirement_file_packages, step_script_path,
+                               local_build_paths_overlap)
+    files = {entry.path: entry for entry in expanded}
+    for target in ("_colabcola/launch.py", "_colabcola/environment_runtime.py", "_colabcola/commands.json"):
+        if target not in files:
+            raise SpecError("named environments require packaged generated file: " + target)
+    config_file = files["_colabcola/commands.json"].source
+    if config_file.stat().st_size > 1024 * 1024:
+        raise SpecError("generated step configuration is too large")
+    try:
+        config = json.loads(config_file.read_text(encoding="utf-8"))
+    except (UnicodeError, ValueError) as exc:
+        raise SpecError("invalid generated step configuration") from exc
+    expected_config = {"steps": [step.mapping() for step in spec.steps]}
+    shell_scripts = {}
+    for step in spec.steps:
+        target = step_script_path(step.mapping())
+        if target is not None and target not in files:
+            raise SpecError("step script is not in the packaged project: " + target)
+        if step.command[0] == "bash":
+            if files[target].role != "source":
+                raise SpecError("Bash step script must be a packaged source file: " + target)
+            if "_colabcola/shell_runtime.py" not in files:
+                raise SpecError("Bash steps require packaged generated file: _colabcola/shell_runtime.py")
+            with files[target].source.open("rb") as stream:
+                shell_scripts[target] = hashlib.file_digest(stream, "sha256").hexdigest()
+        if step.cwd != "." and not any(p.startswith(step.cwd + "/") for p in files):
+            raise SpecError("step cwd is not in the packaged project: " + step.cwd)
+    if shell_scripts:
+        expected_config["shell_scripts"] = shell_scripts
+    if config != expected_config:
+        raise SpecError("generated commands.json does not match the declared ordered steps or shell script hashes")
+    for environment in spec.environments:
+        definition = environment.mapping()
+        for target in definition["pip"].get("wheels", []):
+            if target not in files or files[target].role != "wheel":
+                raise SpecError("environment wheel must resolve to a packaged file with role 'wheel': " + target)
+        packages = list(definition["pip"]["packages"])
+        for target in definition["pip"]["requirements"]:
+            if target not in files:
+                raise SpecError("environment requirements file is not packaged: " + target)
+            source = files[target].source
+            if source.stat().st_size > REQUIREMENT_FILE_BYTES:
+                raise SpecError("environment requirements file exceeds the 1 MiB limit: " + target)
+            try:
+                text = source.read_text(encoding="utf-8-sig")
+            except UnicodeError as exc:
+                raise SpecError("environment requirements must be UTF-8: " + target) from exc
+            packages.extend(requirement_file_packages(text, target))
+        for package in packages:
+            if package.startswith("./"):
+                target = package[2:]
+                if not any(path == target or path.startswith(target + "/") for path in files):
+                    raise SpecError("environment local dependency is not packaged: " + target)
+        for source in definition["pip"].get("cached_builds", []):
+            target = source[2:]
+            if any(local_build_paths_overlap(source, package)
+                   for package in packages if package.startswith("./")):
+                raise SpecError("cached native build overlaps an ordinary pip dependency: " + target)
+            members = [entry for name, entry in files.items() if name.startswith(target + "/")]
+            if (not members or not any(name in files and files[name].role == "source"
+                                       for name in (target + "/setup.py", target + "/pyproject.toml"))
+                    or any(entry.role != "source" for entry in members)):
+                raise SpecError("cached native build must be a packaged source directory with setup.py or pyproject.toml: " + target)
+            if len(members) > 20_000 or sum(entry.source.stat().st_size for entry in members) > 512 * 1024**2:
+                raise SpecError("cached native build source exceeds its bounds: " + target)
+            if any(local_build_paths_overlap(target, entry.target)
+                   for entry in (*spec.private_inputs, *spec.remote_inputs)):
+                raise SpecError("cached native build directory overlaps an acquired input: " + target)
 
 
 def _expand_payload(spec: JobSpec) -> tuple[_ExpandedFile, ...]:
@@ -379,6 +455,23 @@ def _reject_remote_input_conflicts(spec: JobSpec, files: Sequence[_ExpandedFile]
                 )
 
 
+def _reject_private_input_conflicts(spec: JobSpec, files: Sequence[_ExpandedFile]) -> None:
+    if not spec.private_inputs:
+        return
+    from .private_inputs import source_filter
+    private_source = source_filter([entry.source for entry in spec.private_inputs])
+    if len(files) + len(spec.remote_inputs) + len(spec.private_inputs) > spec.limits.maximum_file_count:
+        raise SpecError("expanded payload plus external inputs exceed limits.maximum_file_count")
+    targets = [entry.target.casefold() for entry in spec.private_inputs]
+    others = [item.path.casefold() for item in files] + [entry.target.casefold() for entry in spec.remote_inputs]
+    for i, target in enumerate(targets):
+        for other in others + targets[:i]:
+            if target == other or target.startswith(other + "/") or other.startswith(target + "/"):
+                raise SpecError("private input target collides with another job path: " + target)
+    if any(private_source(item.source) for item in files):
+        raise SpecError("private input source must not also be an embedded payload file")
+
+
 def _validate_runtime_targets(spec: JobSpec, files: Sequence[_ExpandedFile]) -> None:
     roles_by_path = {item.path: item.role for item in files}
     entrypoint_role = roles_by_path.get(spec.entrypoint.path)
@@ -514,6 +607,11 @@ def _portable_manifest(
             "timeout_seconds": spec.run.timeout_seconds,
         },
     }
+    if spec.environments:
+        from .environment_profiles import MICROMAMBA
+        manifest["environments"] = {environment.name: environment.mapping() for environment in spec.environments}
+        manifest["steps"] = [step.mapping() for step in spec.steps]
+        manifest["environment_manager"] = dict(MICROMAMBA)
     if spec.python.isolation is not None:
         from dataclasses import asdict
         manifest["python"]["isolation"] = asdict(spec.python.isolation)
@@ -547,6 +645,8 @@ def _portable_manifest(
             }
             for entry in sorted(spec.remote_inputs, key=lambda entry: entry.target)
         ]
+    if spec.private_inputs:
+        manifest["private_inputs"] = [entry.mapping() for entry in sorted(spec.private_inputs, key=lambda e: e.target)]
     return manifest
 
 

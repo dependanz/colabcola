@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import uuid
 from urllib.parse import urlparse
 
-from .lifecycle_io import LifecycleError, AllocationRejected, atomic
+from .lifecycle_io import LifecycleError, RuntimeStatusUnavailable, AllocationRejected, atomic
 from .lifecycle_provider import GoogleProvider, credentials, verify_provider
 
 BASE = 'https://colaboratory.googleapis.com'
@@ -200,7 +200,7 @@ class RestGoogleProvider(GoogleProvider):
     def _session(self, endpoint):
         value = self.lookup(endpoint)
         if value is None:
-            raise LifecycleError('owned runtime is absent')
+            raise RuntimeStatusUnavailable('owned runtime is absent', signal='assignment_unavailable')
         info = value.get('connectionInfo', {})
         try:
             expiry = datetime.fromisoformat(info['expireTime'].replace('Z', '+00:00'))
@@ -210,4 +210,4 @@ class RestGoogleProvider(GoogleProvider):
                 raise ValueError()
             return SimpleNamespace(url=info['url'], token=info['token'], endpoint=endpoint)
         except (KeyError, ValueError, TypeError):
-            raise LifecycleError('runtime connection information unavailable or expired') from None
+            raise RuntimeStatusUnavailable('runtime connection information unavailable or expired', signal='runtime_access_unavailable') from None

@@ -1,0 +1,50 @@
+name = "native-wheel-cache-t4-nvdiffrast"
+project = "."
+include = ["probe.py", "trial.txt", "native.txt", "native/**"]
+inputs = []
+
+[environments.probe]
+python = "3.12"
+cuda = "12.8"
+
+[environments.probe.conda]
+channels = ["nvidia/label/cuda-12.8.1", "conda-forge"]
+packages = [
+    "cuda-nvcc=12.8.93", "cuda-cudart-dev=12.8.90", "cuda-cccl=12.8.90",
+    "gxx_linux-64=13.3.0", "ninja=1.12.1", "setuptools=80.9.0",
+    "wheel=0.45.1", "numpy=2.1.3",
+]
+
+[environments.probe.pip]
+index_url = "https://download.pytorch.org/whl/cu128"
+packages = ["torch==2.7.1+cu128"]
+no_build_isolation = true
+
+[environments.probe.env]
+MAX_JOBS = "2"
+TORCH_CUDA_ARCH_LIST = "7.5"
+
+[[steps]]
+name = "check-t4-rasterizer"
+environment = "probe"
+command = ["python", "probe.py"]
+
+[compute]
+gpu = "T4"
+high_mem = false
+
+[outputs]
+include = ["outputs/probe.json"]
+maximum_bytes = 65536
+checkpoints = []
+logs = []
+
+[limits]
+timeout_seconds = 180
+max_seconds = 1800
+max_runtimes = 1
+seed = 2026
+
+[execution]
+runtime_version = "latest"
+provider_backend = "legacy"

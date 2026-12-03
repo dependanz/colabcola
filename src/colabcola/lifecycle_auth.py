@@ -2,7 +2,7 @@
 import math
 import threading
 import time
-from .lifecycle_io import LifecycleError
+from .lifecycle_io import DriveAccessUnavailable
 
 
 class TokenLease:
@@ -19,7 +19,7 @@ class TokenLease:
                 if (not isinstance(value, dict) or not isinstance(value.get('access_token'), str)
                         or not value['access_token'] or type(value.get('expires_at')) not in (int, float)
                         or not math.isfinite(value['expires_at']) or not value['expires_at'] > self.clock() + self.margin):
-                    raise LifecycleError('Drive helper must return more than 600 seconds of access')
+                    raise DriveAccessUnavailable('Drive helper must return more than 600 seconds of access')
                 # Discard any unexpected helper fields, especially refresh credentials.
                 self._value = {k: value[k] for k in ('access_token', 'expires_at')}
             return dict(self._value)

@@ -185,7 +185,14 @@ def _controller_document(
     ]
     cells.extend(
         _code_cell(source, group=group)
-        for group, source in drive_runtime_cell_sources(isolated=bool(manifest["python"].get("isolation")))
+        for group, source in drive_runtime_cell_sources(
+            isolated=bool(manifest["python"].get("isolation")),
+            remote_inputs=bool(manifest.get("remote_inputs")),
+            named_environments=bool(manifest.get("environments")),
+            environment_cache=any(e.get("cache") is True for e in manifest.get("environments", {}).values()),
+            native_wheel_cache=any(e["pip"].get("cached_builds") for e in manifest.get("environments", {}).values()),
+            durable_checkpoints=bool(manifest.get("durable_checkpoints")),
+        )
     )
     return {
         "cells": cells,

@@ -3,6 +3,7 @@ from __future__ import annotations
 from .console import ConsoleUI, emit_json
 import argparse
 import fnmatch
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -56,6 +57,17 @@ for index, command in enumerate(commands):
 '''
 
 
+# Keep the exact original launcher bytes for jobs without Bash commands.
+_BASH_LAUNCHER = _LAUNCHER.replace(
+    'config = json.loads', 'from shell_runtime import packaged_bash_argv\n\nconfig = json.loads', 1
+).replace(
+    '    if config.get("console_commands", [False] * len(commands))[index]:',
+    '    if args[0] == "bash":\n'
+    '        invocation = packaged_bash_argv(args, Path.cwd(), expected_sha256=config.get("shell_scripts", {}).get(args[1]))\n'
+    '    elif config.get("console_commands", [False] * len(commands))[index]:', 1
+)
+
+
 def parser():
     p = argparse.ArgumentParser(prog='colabcola package', description=__doc__,
         epilog='Options precede SCRIPT.py [args] or -- python [-m MODULE | SCRIPT.py] [args]. No upload or execution.')
@@ -65,7 +77,7 @@ def parser():
     p.add_argument('--save-colaml', '--save-answers', dest='save_answers', type=Path, metavar='COLAML', help='save resolved configuration to a new .colaml file (--save-answers is a compatibility alias)')
     p.add_argument('--interactive', action='store_true', help='ask questions even when an explicit --output is supplied')
     p.add_argument('--non-interactive', action='store_true', help='fail with missing questions instead of reading stdin')
-    p.add_argument('--command', action='append', dest='command_strings', default=[], help='one command in an ordered sequence; repeatable, no shell execution')
+    p.add_argument('--command', action='append', dest='command_strings', default=[], help='one command in an ordered sequence; repeatable, no shell command strings')
     p.add_argument('--include', action='append', default=[], help='include only matching project-relative files; repeatable')
     p.add_argument('--name')
     p.add_argument('--data', action='append', default=[], metavar='SOURCE=TARGET', help='file or directory mapped relative to job root')
@@ -194,8 +206,43 @@ def package(args):
         raise SpecError('--timeout must be positive and below --max-seconds to leave time for recovery')
     if args.resume_arg and (not args.checkpoint or not args.resume_arg.startswith('--')):
         raise SpecError('--resume-arg requires --checkpoint and an option beginning with --')
+    from .environments import normalize_environments, normalize_steps, shell_script_path, _SHELLS
+    named = bool(getattr(args, 'environments', None))
+    environments = normalize_environments(args.environments) if named else {}
+    steps = normalize_steps(args.steps, environments) if named else []
+    if named and (args.requirements or args.wheel or args.runtime_requirement or args.isolated_python or getattr(args, 'extra_requirements', [])):
+        raise SpecError('named environments cannot be combined with global dependency, wheel or isolation settings')
+    if named and args.resume_arg:
+        raise SpecError('named steps read COLABCOLA_RESUME_MANIFEST; resume-arg is not supported')
+    from .private_inputs import (local_binding, private_target, inspect_source, freeze_source,
+                                 source_filter, PRIVATE_INPUT_COUNT, PRIVATE_INPUT_TOTAL_BYTES)
+    declarations = getattr(args, "private_inputs", [])
+    if len(declarations) > PRIVATE_INPUT_COUNT:
+        raise SpecError("private input count exceeds 64")
+    private_inputs = []
+    total = 0
+    for item in declarations:
+        source = local_binding(item["source"], Path.cwd())
+        target = private_target(item["target"], "private input target")
+        metadata = inspect_source(source)
+        if total + metadata.st_size > PRIVATE_INPUT_TOTAL_BYTES:
+            raise SpecError("private input total exceeds 8 GiB")
+        identity = freeze_source(source)
+        total += identity["bytes"]
+        if total > PRIVATE_INPUT_TOTAL_BYTES:
+            raise SpecError("private input total exceeds 8 GiB")
+        private_inputs.append({"source": str(source), "target": target, **identity})
+    private_source = source_filter([Path(item["source"]) for item in private_inputs])
+    if any(private_source(Path(os.path.abspath(path))) for path in (
+            *args.requirements, *args.remote_inputs, *args.wheel,
+            *[p for p in (args.answers, args.commands, args.token_command) if p is not None])):
+        raise SpecError("private input cannot be a packaging control file or embedded wheel")
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
-    if getattr(args, 'command_arrays', None):
+    if named and (command or args.commands or args.command_strings):
+        raise SpecError('named steps cannot be overridden by command arguments')
+    if named:
+        commands = [step['command'] for step in steps]
+    elif getattr(args, 'command_arrays', None):
         commands = args.command_arrays
     elif args.commands:
         if command: raise SpecError('use either --commands or a command, not both')
@@ -203,32 +250,45 @@ def package(args):
     else: commands = [command]
     if not isinstance(commands,list) or not commands or len(commands)>128:
         raise SpecError('commands must be a nonempty array of at most 128 argv arrays')
-    normalized = []; console_commands = []
-    for cmd in commands:
-        if not isinstance(cmd,list) or not cmd or any(not isinstance(a,str) or '\0' in a for a in cmd):
-            raise SpecError('each command must be a nonempty string argv array without NUL bytes')
-        cmd = list(cmd)
-        python_command = bool(re.fullmatch(r'python(?:3(?:\.\d+)?)?(?:\.exe)?', cmd[0]))
-        if python_command: cmd.pop(0)
-        if not cmd: raise SpecError('Python command needs a script or -m MODULE')
-        console = not python_command and cmd[0] != '-m' and not cmd[0].endswith('.py')
-        if console:
-            if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', cmd[0]) or cmd[0] in ('bash','sh','cmd','powershell','pwsh'):
-                raise SpecError('use a portable installed console command; shell programs are not supported')
-        elif cmd[0] != '-m' and not cmd[0].endswith('.py'):
-            raise SpecError('Python commands must run a .py script or -m MODULE')
-        if cmd[0]=='-m' and (len(cmd)<2 or not re.fullmatch(r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*',cmd[1])):
-            raise SpecError('python -m needs a dotted module name')
-        console_commands.append(console)
-        normalized.append(cmd)
+    if named:
+        normalized = [list(command) for command in commands]
+        console_commands = [False] * len(commands)
+    else:
+        normalized = []; console_commands = []
+        for cmd in commands:
+            if not isinstance(cmd,list) or not cmd or any(not isinstance(a,str) or '\0' in a for a in cmd):
+                raise SpecError('each command must be a nonempty string argv array without NUL bytes')
+            cmd = list(cmd)
+            if shell_script_path(cmd) is not None:
+                normalized.append(cmd)
+                console_commands.append(False)
+                continue
+            python_command = bool(re.fullmatch(r'python(?:3(?:\.\d+)?)?(?:\.exe)?', cmd[0]))
+            if python_command: cmd.pop(0)
+            if not cmd: raise SpecError('Python command needs a script or -m MODULE')
+            console = not python_command and cmd[0] != '-m' and not cmd[0].endswith('.py')
+            if console:
+                if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', cmd[0]) or cmd[0].lower().removesuffix('.exe') in _SHELLS:
+                    raise SpecError('use a portable installed console command or bash with a packaged .sh script; other shell programs are not supported')
+            elif cmd[0] != '-m' and not cmd[0].endswith('.py'):
+                raise SpecError('Python commands must run a .py script or -m MODULE')
+            if cmd[0]=='-m' and (len(cmd)<2 or not re.fullmatch(r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*',cmd[1])):
+                raise SpecError('python -m needs a dotted module name')
+            console_commands.append(console)
+            normalized.append(cmd)
     if len(normalized)>1 and args.resume_arg:
         raise SpecError('resume-arg currently supports one command; sequences restart from their first command')
     project = _safe_input(args.project) if args.project else None
     if project and not project.is_dir(): raise SpecError('--project must be a directory')
-    if not project and (len(normalized)>1 or normalized[0][0]=='-m'):
+    has_shell = any(cmd[0] == 'bash' for cmd in normalized)
+    if has_shell and not project:
+        raise SpecError('Bash script packaging requires --project')
+    if not project and (named or len(normalized)>1 or normalized[0][0]=='-m'):
         raise SpecError('module and sequence packaging requires --project')
     files = {}
     def add(source,target,role):
+        if private_source(source):
+            raise SpecError("private input source cannot also be embedded")
         if _private_host_path(source):
             raise SpecError('Colabcola account configuration cannot be packaged')
         target = _portable_path(target, 'package target')
@@ -242,13 +302,31 @@ def package(args):
     if project:
         patterns = list(args.exclude)
         ignore = project/'.colabcolaignore'
-        if ignore.is_file(): patterns += [s.strip() for s in ignore.read_text(encoding='utf-8').splitlines() if s.strip() and not s.lstrip().startswith('#')]
+        if not private_source(ignore) and ignore.is_file(): patterns += [s.strip() for s in ignore.read_text(encoding='utf-8').splitlines() if s.strip() and not s.lstrip().startswith('#')]
         for source,rel in _files(project,patterns):
-            if source in (args.commands,): continue
+            if source in (args.commands,) or private_source(source): continue
             if getattr(args, 'include', []) and not any(fnmatch.fnmatchcase(rel, pat) for pat in args.include): continue
             add(source,rel,'source')
-    for cmd, console in zip(normalized, console_commands):
-        if console: continue
+    # Explicit wheel declarations must reference included project source files,
+    # not a host path or an external data mapping. Classify once even if several
+    # environments use the same wheel. Keep targets project-relative.
+    if named:
+        for target in sorted({wheel for definition in environments.values()
+                              for wheel in definition["pip"].get("wheels", [])}):
+            if target not in files or files[target][1] != 'source':
+                raise SpecError('environment wheel is not in the packaged project: ' + target)
+            source, _ = files[target]
+            if not source.is_file():
+                raise SpecError('environment wheel must be a regular file: ' + target)
+            files[target] = (source, 'wheel')
+    # Resolve scripts against the selected source tree before input mappings
+    # are added; an external data mapping cannot introduce an executable.
+    for index, cmd in enumerate(normalized):
+        target = shell_script_path(cmd, steps[index]['cwd'] if named else '.')
+        if target is not None and (target not in files or files[target][1] != 'source'):
+            raise SpecError('Bash step script is not in the packaged project: ' + target)
+    for cmd, console in ([] if named else zip(normalized, console_commands)):
+        if console or cmd[0] == 'bash': continue
         if cmd[0]=='-m':
             module = cmd[1].replace('.','/')
             if module+'.py' not in files and module+'/__main__.py' not in files and not getattr(args, 'allow_installed_modules', False):
@@ -315,11 +393,29 @@ def package(args):
             dest=temporary/target;dest.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(source,dest)
             payload.append({'role':role,'source':assets.name+'/'+target,'target':target})
         generated=temporary/'_colabcola';generated.mkdir()
-        (generated/'launch.py').write_text(_LAUNCHER,encoding='utf-8',newline='\n')
-        command_config={'commands':normalized,'resume_arg':args.resume_arg}
-        if any(console_commands): command_config['console_commands']=console_commands
+        if named:
+            module_root = Path(__file__).parent
+            shutil.copyfile(module_root/'step_launcher.py', generated/'launch.py')
+            shutil.copyfile(module_root/'environment_runtime.py', generated/'environment_runtime.py')
+            command_config = {'steps': steps}
+            generated_files = ('launch.py', 'environment_runtime.py', 'commands.json')
+        else:
+            (generated/'launch.py').write_text(_BASH_LAUNCHER if has_shell else _LAUNCHER,encoding='utf-8',newline='\n')
+            command_config={'commands':normalized,'resume_arg':args.resume_arg}
+            if any(console_commands): command_config['console_commands']=console_commands
+            generated_files = ('launch.py', 'commands.json')
+        if has_shell:
+            shell_scripts = {}
+            for index, cmd in enumerate(normalized):
+                target = shell_script_path(cmd, steps[index]['cwd'] if named else '.')
+                if target is not None:
+                    with (temporary / target).open('rb') as stream:
+                        shell_scripts[target] = hashlib.file_digest(stream, 'sha256').hexdigest()
+            command_config['shell_scripts'] = shell_scripts
+            shutil.copyfile(Path(__file__).with_name('shell_runtime.py'), generated/'shell_runtime.py')
+            generated_files += ('shell_runtime.py',)
         (generated/'commands.json').write_text(json.dumps(command_config,sort_keys=True)+'\n',encoding='utf-8',newline='\n')
-        for filename in ('launch.py','commands.json'):
+        for filename in generated_files:
             payload.append({'role':'source','source':assets.name+'/_colabcola/'+filename,'target':'_colabcola/'+filename})
         if argv is not None: (generated/'drive-helper.json').write_text(json.dumps(argv)+'\n',encoding='utf-8')
         job={'schema_version':1,'name':name,'payload':payload,
@@ -329,10 +425,14 @@ def package(args):
             'resources':{'accelerator':'cpu' if args.gpu=='NONE' else 'gpu','gpu_count':0 if args.gpu=='NONE' else 1,'cuda_required':args.gpu!='NONE','minimum_gpu_memory_bytes':args.minimum_gpu_memory_bytes},
             'run':{'timeout_seconds':args.timeout,'seed':args.seed,'environment':env,'capture_stdout':True,'capture_stderr':True},
             'outputs':[{'pattern':pat,'required':bool(args.artifact),'maximum_bytes':args.artifact_max_bytes} for pat in (args.artifact or ['outputs/**'])],
-            'limits':{'maximum_file_count':max(100,len(payload)+len(remote_inputs)+10)},
+            'limits':{'maximum_file_count':max(100,len(payload)+len(remote_inputs)+len(private_inputs)+10)},
             'managed_recovery':{'checkpoint_pattern':args.checkpoint or 'outputs/_colabcola/disabled-*.json','log_patterns':args.log}}
+        if named:
+            job['environments'] = environments
+            job['steps'] = steps
         if args.artifact_group: job['managed_recovery']['artifact_groups']=args.artifact_group
         if remote_inputs: job['remote_inputs']=remote_inputs
+        if private_inputs: job['private_inputs']=private_inputs
         if args.isolated_python:
             from .python_profiles import PYTHON_312
             job['python']['isolation'] = dict(PYTHON_312)
@@ -348,12 +448,16 @@ def package(args):
         with output.open('x',encoding='utf-8',newline='\n') as f:
             created.append(output);json.dump(job,f,indent=2);f.write('\n')
         committed=True
-        return {'state':'packaged','job':str(output),'files_directory':str(assets),'job_id':bundle.job_id,
+        from .failed_output_diagnostics import PACKAGE_WARNING
+        warnings = [PACKAGE_WARNING] if len(normalized) > 1 and not args.artifact_group else []
+        return {'warnings':warnings,'state':'packaged','job':str(output),'files_directory':str(assets),'job_id':bundle.job_id,
                 'files':len(bundle.files),'input_bytes':bundle.raw_input_bytes,'commands':normalized,
+                **({'private_input_bytes':total, 'private_input_count':len(private_inputs)} if private_inputs else {}),
                 'execution_config':str(config_path) if config else None,
                 'requested_gpu':args.gpu,'runtime_version':args.runtime_version,
                 'provider_backend':args.provider_backend,'high_mem':args.high_mem,
-                'dependency_policy':'remote index resolution; use hashed install requirements for locked dependencies' if pip_requirements else 'declared runtime constraints / hashed installs',
+                'dependency_policy':('named environment conda/pip resolution on the runtime' if named else
+                    'remote index resolution; use hashed install requirements for locked dependencies' if pip_requirements else 'declared runtime constraints / hashed installs'),
                 'recovery':'checkpoint manifest plus resume argument' if args.resume_arg else 'restart commands from the beginning; no in-memory state capture'}
     finally:
         if not committed:
@@ -383,6 +487,8 @@ def main(argv=None):
                 result['questions_asked']=questions
                 result['answers_file']=str(save_path) if save_path else None
                 if save_path: save_answers(save_path, answers)
+            for warning in result.get("warnings", []):
+                ConsoleUI().say("Warning: " + warning)
             emit_json(result, indent=2)
             return 0
     except (SpecError,BundleError,LifecycleError,OSError,ValueError,EOFError,KeyboardInterrupt) as exc:

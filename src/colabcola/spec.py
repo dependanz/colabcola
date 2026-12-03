@@ -47,6 +47,19 @@ class RemoteInputSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class PrivateInputSpec:
+    """Local source binding; only target, bytes and digest are portable."""
+
+    target: str
+    source: Path
+    bytes: int
+    sha256: str
+
+    def mapping(self):
+        return {"target": self.target, "bytes": self.bytes, "sha256": self.sha256}
+
+
+@dataclass(frozen=True, slots=True)
 class PayloadEntry:
     role: str
     source: Path
@@ -144,6 +157,27 @@ class ManagedRecoverySpec:
 
 
 @dataclass(frozen=True, slots=True)
+class EnvironmentSpec:
+    name: str
+    definition_json: str
+
+    def mapping(self):
+        return json.loads(self.definition_json)
+
+
+@dataclass(frozen=True, slots=True)
+class StepSpec:
+    name: str
+    environment: str
+    command: tuple[str, ...]
+    cwd: str
+
+    def mapping(self):
+        return {"name": self.name, "environment": self.environment,
+                "command": list(self.command), "cwd": self.cwd}
+
+
+@dataclass(frozen=True, slots=True)
 class JobSpec:
     schema_version: int
     name: str
@@ -158,6 +192,9 @@ class JobSpec:
     durable_checkpoints: DurableCheckpointSpec | None = None
     remote_inputs: tuple[RemoteInputSpec, ...] = ()
     managed_recovery: ManagedRecoverySpec | None = None
+    environments: tuple[EnvironmentSpec, ...] = ()
+    steps: tuple[StepSpec, ...] = ()
+    private_inputs: tuple[PrivateInputSpec, ...] = ()
 
     @classmethod
     def from_mapping(
@@ -178,7 +215,7 @@ class JobSpec:
                 "outputs",
                 "limits",
             },
-            optional={"durable_checkpoints", "remote_inputs", "managed_recovery"},
+            optional={"durable_checkpoints", "remote_inputs", "managed_recovery", "environments", "steps", "private_inputs"},
             where="JobSpec",
         )
 
@@ -214,6 +251,22 @@ class JobSpec:
         runtime = _parse_runtime(root["runtime"])
         resources = _parse_resources(root["resources"])
         run = _parse_run(root["run"])
+        environments = ()
+        steps = ()
+        if ("environments" in root) != ("steps" in root):
+            raise SpecError("environments and steps must be declared together")
+        if "environments" in root:
+            from .environments import normalize_environments, normalize_steps, normalize_environment_variables
+            definitions = normalize_environments(root["environments"])
+            ordered = normalize_steps(root["steps"], definitions)
+            environments = tuple(EnvironmentSpec(key, json.dumps(item, sort_keys=True)) for key, item in definitions.items())
+            steps = tuple(StepSpec(item["name"], item["environment"], tuple(item["command"]), item["cwd"]) for item in ordered)
+            if (python.isolation is not None or python.runtime_requirements or python.install_requirements
+                    or python.pip_requirements or python.embedded_wheels):
+                raise SpecError("named environments cannot be combined with global Python dependency or isolation settings")
+            normalize_environment_variables(dict(run.environment), "run.environment")
+            if entrypoint.path != "_colabcola/launch.py" or entrypoint.cwd != "." or entrypoint.argv:
+                raise SpecError("named steps require the generated _colabcola/launch.py entrypoint with cwd '.' and no argv")
         if python.isolation is not None:
             forbidden = [key for key, _ in run.environment
                          if (key.startswith(("PYTHON", "PIP_")) and key != "PYTHONUNBUFFERED")
@@ -249,6 +302,9 @@ class JobSpec:
             limits=limits,
             durable_checkpoints=durable_checkpoints,
             remote_inputs=remote_inputs,
+            private_inputs=_parse_private_inputs(root.get("private_inputs", []), resolved_base),
+            environments=environments,
+            steps=steps,
             managed_recovery=(
                 _parse_managed_recovery(root["managed_recovery"])
                 if "managed_recovery" in root else None
@@ -524,6 +580,37 @@ def _parse_limits(value: Any) -> LimitSpec:
             item["maximum_file_count"], f"{where}.maximum_file_count"
         ),
     )
+
+
+def _parse_private_inputs(value, base_dir):
+    from .private_inputs import (PRIVATE_INPUT_COUNT, PRIVATE_INPUT_TOTAL_BYTES,
+                                 private_target, local_binding, inspect_source)
+    from .lifecycle_io import private_asset_identity, LifecycleError
+    entries = _array(value, "JobSpec.private_inputs")
+    if len(entries) > PRIVATE_INPUT_COUNT:
+        raise SpecError("private input count exceeds 64")
+    records = []
+    sources, targets = set(), set()
+    for index, raw in enumerate(entries):
+        where = f"JobSpec.private_inputs[{index}]"
+        item = _object(raw, where)
+        _keys(item, required={"source", "target", "bytes", "sha256"}, optional=set(), where=where)
+        target = private_target(item["target"], where + ".target")
+        source = local_binding(item["source"], base_dir)
+        inspect_source(source, missing_ok=True)
+        sha = _string(item["sha256"], where + ".sha256").lower()
+        try:
+            identity = private_asset_identity(item["bytes"], sha)
+        except LifecycleError as exc:
+            raise SpecError(str(exc)) from None
+        if target.casefold() in targets or source in sources:
+            raise SpecError("duplicate private input source or target")
+        targets.add(target.casefold())
+        sources.add(source)
+        records.append(PrivateInputSpec(target, source, identity["bytes"], identity["sha256"]))
+    if sum(entry.bytes for entry in records) > PRIVATE_INPUT_TOTAL_BYTES:
+        raise SpecError("private input total exceeds 8 GiB")
+    return tuple(records)
 
 
 def _parse_remote_inputs(

@@ -45,6 +45,29 @@ class PreflightTests(unittest.TestCase):
             ("colabcola.preflight.shutil.disk_usage",SimpleNamespace(free=100*1024**3))):
             patch=mock.patch(name,return_value=value);self.patches[name]=patch.start();self.addCleanup(patch.stop)
 
+    def test_prepared_workload_and_finalization_budget_match_frozen_job(self):
+        self.assertEqual(self.plan["workload_timeout_seconds"],60)
+        self.assertEqual(self.plan["finalization_reserve_seconds"],60)
+        detail=preflight._manifest_identity(self.run,self.plan)
+        self.assertEqual(detail["workload_timeout_seconds"],60)
+        self.assertEqual(detail["finalization_reserve_seconds"],60)
+        for key in ("workload_timeout_seconds","finalization_reserve_seconds"):
+            with self.subTest(key=key),self.assertRaisesRegex(LifecycleError,"execution budget"):
+                preflight._manifest_identity(self.run,{**self.plan,key:59})
+
+    def test_prepared_output_rules_are_bound_to_frozen_job(self):
+        manifest = preflight.frozen_job(self.run, self.plan)
+        expected = [{"pattern": row["pattern"], "maximum_bytes": row["maximum_bytes"]}
+                    for row in manifest["outputs"]]
+        self.assertEqual(self.plan["artifact_output_rules"], expected)
+        with self.assertRaisesRegex(LifecycleError, "output rules"):
+            preflight._manifest_identity(self.run, {**self.plan,
+                "artifact_output_rules": [{"pattern": "outputs/foreign/**", "maximum_bytes": 1}]})
+        with self.assertRaisesRegex(LifecycleError, "completed-output groups"):
+            preflight._manifest_identity(self.run, {**self.plan,
+                "artifact_groups": [{"marker": "outputs/foreign.json",
+                                     "files": ["x"], "ready_when": {"state": "complete"}}]})
+
     def run_cli(self,*options):
         self.stdout=io.StringIO();self.stderr=io.StringIO()
         with contextlib.redirect_stdout(self.stdout),contextlib.redirect_stderr(self.stderr):

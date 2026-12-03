@@ -17,14 +17,15 @@ import tomllib
 from .errors import SpecError
 
 _FIELDS = {
-    '': {'commands','project','include','exclude','name','output','inputs','remote_input_files',
-         'environment','compute','outputs','limits','execution'},
+    '': {'commands','project','include','exclude','name','output','inputs','private_inputs','remote_input_files',
+         'environment','environments','steps','compute','outputs','limits','execution'},
     'environment': {'python','requirements','dependencies','runtime_requirements','wheels','isolated_python','env'},
     'compute': {'gpu','minimum_gpu_memory_gib','minimum_gpu_memory_bytes','high_mem'},
     'outputs': {'include','maximum_bytes','checkpoints','resume_arg','logs','completed'},
     'limits': {'timeout_minutes','timeout_seconds','max_seconds','max_runtimes','seed'},
     'execution': {'drive_parent','token_command','runtime_version','provider_backend'},
     'inputs': {'source','target'},
+    'private_inputs': {'source','target'},
 }
 _IMPORT_NAMES = {'PIL':'pillow','cv2':'opencv-python','sklearn':'scikit-learn','yaml':'pyyaml',
                  'skimage':'scikit-image','bs4':'beautifulsoup4'}
@@ -42,16 +43,23 @@ def _validate(data):
     if not isinstance(data, dict): raise SpecError('answers must be a TOML table')
     for section, allowed in _FIELDS.items():
         value = data if not section else data.get(section, {})
-        values = value if section == 'inputs' else [value]
-        if section == 'inputs' and not isinstance(value, list):
-            if value == {}: continue
-            raise SpecError('inputs must be an array of source/target tables')
+        values = value if section in ('inputs','private_inputs') else [value]
+        if section in ('inputs','private_inputs') and not isinstance(value, list):
+            if section not in data or (section == 'inputs' and value == {}): continue
+            raise SpecError(section+' must be an array of source/target tables')
         for item in values:
             if not isinstance(item, dict): raise SpecError(f'{section or "answers"} must contain tables')
             extra = set(item) - allowed
             if extra: raise SpecError(f'unknown answer key: {section + "." if section else ""}{sorted(extra)[0]}')
     for key in ('include','exclude','remote_input_files'):
         if key in data: _strings(data[key],key)
+    if ('environments' in data) != ('steps' in data):
+        raise SpecError('environments and steps must be declared together')
+    if 'environments' in data:
+        from .environments import normalize_environments, normalize_steps
+        normalize_steps(data['steps'], normalize_environments(data['environments']))
+        if 'commands' in data:
+            raise SpecError('use named steps or commands, not both')
     env=data.get('environment',{})
     for key in ('requirements','dependencies','runtime_requirements','wheels'):
         if key in env: _strings(env[key],'environment.'+key)
@@ -72,6 +80,12 @@ def _validate(data):
     for item in data.get('inputs',[]):
         for key in ('source','target'):
             if not isinstance(item.get(key),str) or not item[key]: raise SpecError('each input needs source and target strings')
+    from .private_inputs import PRIVATE_INPUT_COUNT, private_target
+    if len(data.get('private_inputs',[])) > PRIVATE_INPUT_COUNT:
+        raise SpecError('private input count exceeds 64')
+    for item in data.get('private_inputs',[]):
+        if not isinstance(item.get('source'),str) or not item['source']: raise SpecError('each private input needs a source string')
+        private_target(item.get('target'), 'private_inputs.target')
     for section in ('compute','limits','outputs'):
         for key,value in data.get(section,{}).items():
             if key in ('minimum_gpu_memory_gib','minimum_gpu_memory_bytes','timeout_minutes','timeout_seconds','max_seconds','max_runtimes','seed','maximum_bytes'):
@@ -95,11 +109,12 @@ def _split_command(text):
     return result
 
 
-def inspect_project(root, commands, includes, excludes):
+def inspect_project(root, commands, includes, excludes, *, private_source=None):
     from .packager import _files
+    private_source = private_source or (lambda path: False)
     ignores=root/'.colabcolaignore'
-    if ignores.is_file(): excludes=list(excludes)+[v.strip() for v in ignores.read_text().splitlines() if v.strip() and not v.lstrip().startswith('#')]
-    files=list(_files(root,excludes))
+    if not private_source(ignores) and ignores.is_file(): excludes=list(excludes)+[v.strip() for v in ignores.read_text().splitlines() if v.strip() and not v.lstrip().startswith('#')]
+    files=[(p,r) for p,r in _files(root,excludes) if not private_source(p)]
     import fnmatch
     if includes: files=[(p,r) for p,r in files if any(fnmatch.fnmatchcase(r,pat) for pat in includes)]
     imports=set(); gpu_hint=False
@@ -115,15 +130,16 @@ def inspect_project(root, commands, includes, excludes):
             elif isinstance(node,ast.ImportFrom) and node.level == 0 and node.module: imports.add(node.module.split('.')[0])
             if isinstance(node,ast.Attribute) and node.attr == 'cuda': gpu_hint=True
     for cmd in commands:
+        if cmd[0] == 'bash': continue  # An interpreter, not a Python import.
         if len(cmd)>2 and cmd[1]=='-m': imports.add(cmd[2].split('.')[0])
         elif not re.fullmatch(r'python(?:3(?:\.\d+)?)?(?:\.exe)?',cmd[0]) and not cmd[0].endswith('.py'): imports.add({'torchrun':'torch'}.get(cmd[0],cmd[0]))
     external=sorted(imports - local - sys.stdlib_module_names - {'__future__'})
     dependencies=sorted({_IMPORT_NAMES.get(name,name) for name in external})
     pyproject={}
-    if (root/'pyproject.toml').is_file():
+    if not private_source(root/'pyproject.toml') and (root/'pyproject.toml').is_file():
         try: pyproject=tomllib.loads((root/'pyproject.toml').read_text(encoding='utf-8-sig')).get('project',{})
         except tomllib.TOMLDecodeError as exc: raise SpecError(f'pyproject.toml: {exc}') from None
-    requirements=[str(root/name) for name in ('requirements.lock','requirements.txt') if (root/name).is_file()]
+    requirements=[str(root/name) for name in ('requirements.lock','requirements.txt') if not private_source(root/name) and (root/name).is_file()]
     source_paths=[]
     for cmd in commands:
         if '-m' in cmd[:2]:
@@ -148,6 +164,12 @@ def guide(args, arguments, cli_parser):
         if answer_path.suffix != '.colaml': raise SpecError('--colaml must name a .colaml TOML file')
         data=tomllib.loads(answer_path.read_text(encoding='utf-8-sig'));base=answer_path.parent
     _validate(data)
+    from .private_inputs import local_binding, source_filter
+    args.private_inputs=[{'source':str(local_binding(item['source'],base)), 'target':item['target']}
+                         for item in data.get('private_inputs',[])]
+    private_source=source_filter([Path(item['source']) for item in args.private_inputs])
+    if any(p is not None and private_source(_path(p,cwd)) for p in (args.answers,args.commands)):
+        raise SpecError('private input cannot be a recipe or command file')
     prefix=arguments[:len(arguments)-len(args.command)] if args.command else arguments
     explicit=set()
     for action in cli_parser._actions:
@@ -164,10 +186,17 @@ def guide(args, arguments, cli_parser):
         try: value=input(f'{label} [{default}]: ').strip()
         except EOFError: raise SpecError('missing answer: '+label+'; stdin ended. Supply --colaml or use an interactive terminal') from None
         return value or str(default)
+    from .environments import normalize_environments, normalize_steps
+    named = 'environments' in data
+    args.environments = normalize_environments(data['environments']) if named else {}
+    args.steps = normalize_steps(data['steps'], args.environments) if named else []
     command=args.command[1:] if args.command[:1]==['--'] else args.command
+    if named and (command or args.commands or args.command_strings):
+        raise SpecError('named steps cannot be overridden by command arguments')
     if args.command_strings and (command or args.commands): raise SpecError('use --command, --commands or trailing argv, not a combination')
     if command and args.commands: raise SpecError('use --commands or trailing argv, not both')
-    if args.command_strings: commands=[_split_command(v) for v in args.command_strings]
+    if named: commands=[step['command'] for step in args.steps]
+    elif args.command_strings: commands=[_split_command(v) for v in args.command_strings]
     elif command: commands=[command]
     elif args.commands: commands=json.loads(args.commands.read_text(encoding='utf-8-sig'))
     else: commands=get('','commands',None)
@@ -175,6 +204,9 @@ def guide(args, arguments, cli_parser):
         commands=[_split_command(ask('Command to run in Colab'))]
     _validate({'commands':commands})
     commands=[list(cmd) for cmd in commands]
+    from .environments import shell_script_path
+    for index, cmd in enumerate(commands):
+        shell_script_path(cmd, args.steps[index]['cwd'] if named else '.')
     root=_path(args.project,cwd) if args.project else _path(get('','project','.'),base)
     # An absolute standalone entry outside cwd supplies a useful project context.
     if not args.project and 'project' not in data and len(commands)==1:
@@ -188,7 +220,7 @@ def guide(args, arguments, cli_parser):
     args.project=root
     assign('include','','include',lambda v:_strings(v,'include'))
     assign('exclude','','exclude',lambda v:_strings(v,'exclude'))
-    info=inspect_project(root,commands,args.include,args.exclude)
+    info=inspect_project(root,commands,args.include,args.exclude,private_source=private_source)
     print(f'Project: {root}\nFound {info["files"]} project files; inspecting source without running it.',file=sys.stderr)
     if info['imports']: print('External imports: '+', '.join(info['imports']),file=sys.stderr)
     assign('name','','name')
@@ -206,7 +238,7 @@ def guide(args, arguments, cli_parser):
             for i,token in enumerate(cmd):
                 if i and cmd[i-1] in ('--data','--dataset','--input','--input-dir','--config'):
                     source=_path(token,root)
-                    if source.exists():
+                    if source.exists() and not private_source(source):
                         try: source.relative_to(root)
                         except ValueError:
                             target='data' if cmd[i-1] in ('--data','--dataset') else source.name
@@ -221,24 +253,38 @@ def guide(args, arguments, cli_parser):
         args.data.append(str(source)+'='+target);input_records.append({'source':str(source),'target':target})
     # Rewrite only actual path arguments covered by an explicit input mapping.
     # Command executables and script paths are handled by the general packager.
-    for cmd in commands:
-        start=3 if len(cmd)>2 and cmd[1]=='-m' else 2 if re.fullmatch(r'python(?:3(?:\.\d+)?)?(?:\.exe)?',cmd[0]) else 1
+    for command_index, cmd in enumerate(commands):
+        step_cwd = args.steps[command_index]['cwd'] if named else '.'
+        command_root = root/step_cwd
+        start=2 if cmd[0]=='bash' else 3 if len(cmd)>2 and cmd[1]=='-m' else 2 if re.fullmatch(r'python(?:3(?:\.\d+)?)?(?:\.exe)?',cmd[0]) else 1
         for i in range(start,len(cmd)):
             token=cmd[i]
             flag,separator,value=token.partition('=') if token.startswith('--') else ('','','')
             candidate=value if separator else token
             if candidate.startswith('-'): continue
-            path=_path(candidate,root)
+            path=_path(candidate,command_root)
             if Path(candidate).is_absolute() and path.exists():
                 try: relative=path.relative_to(root)
                 except ValueError: pass
                 else:
-                    value=relative.as_posix()
+                    import posixpath
+                    value=posixpath.relpath(relative.as_posix(), step_cwd)
                     cmd[i]=flag+'='+value if separator else value
+            for item in args.private_inputs:
+                if path == Path(item['source']):
+                    import posixpath
+                    target=posixpath.relpath(item['target'], step_cwd)
+                    cmd[i]=flag+'='+target if separator else target
+                    break
+            else:
+                item=None
+            if item is not None: continue
             for item in sorted(input_records,key=lambda x:len(x['source']),reverse=True):
                 try: relative=path.relative_to(item['source'])
                 except ValueError: continue
                 target=item['target']+('/'+relative.as_posix() if relative.parts else '')
+                import posixpath
+                target=posixpath.relpath(target, step_cwd)
                 cmd[i]=flag+'='+target if separator else target
                 break
     assign('requirements','environment','requirements',lambda v:[_path(x,base) for x in _strings(v,'environment.requirements')])
@@ -247,7 +293,7 @@ def guide(args, arguments, cli_parser):
     assign('remote_inputs','','remote_input_files',lambda v:[_path(x,base) for x in _strings(v,'remote_input_files')])
     declared=bool({'requirements','runtime_requirement'} & explicit) or any(k in data.get('environment',{}) for k in ('requirements','dependencies','runtime_requirements'))
     dependencies=_strings(get('environment','dependencies',[]),'environment.dependencies')
-    if not declared:
+    if not declared and not named:
         if info['requirements']:
             selected=info['requirements'][0]
             # Multiple declarations require a choice rather than merging incompatible locks.
@@ -268,13 +314,13 @@ def guide(args, arguments, cli_parser):
         if req.url: raise SpecError('URL dependencies are not supported; use remote inputs or an embedded wheel')
     args.extra_requirements=dependencies
     assign('requires_python','environment','python')
-    if 'requires_python' not in explicit and get('environment','python') is _MISSING:
+    if not named and 'requires_python' not in explicit and get('environment','python') is _MISSING:
         args.requires_python=info['project_metadata'].get('requires-python',args.requires_python)
     assign('isolated_python','environment','isolated_python')
     if args.isolated_python not in (None,'3.12'): raise SpecError('isolated Python currently supports 3.12 only')
     assign('env','environment','env',lambda v:[k+'='+value for k,value in v.items()])
     env=dict(v.split('=',1) for v in args.env)
-    if info['pythonpath'] and 'PYTHONPATH' not in env: env['PYTHONPATH']=':'.join(info['pythonpath'])
+    if not named and info['pythonpath'] and 'PYTHONPATH' not in env: env['PYTHONPATH']=':'.join(info['pythonpath'])
     args.env=[key+'='+value for key,value in env.items()]
     args.allow_installed_modules=True
     if 'gpu' not in explicit:
@@ -323,6 +369,9 @@ def guide(args, arguments, cli_parser):
     args.output=_path(args.output,cwd)
     if args.token_command: args.token_command=_path(args.token_command,cwd)
     args.command_arrays=commands
+    if named:
+        for step, command in zip(args.steps, commands):
+            step['command'] = command
     # Persist fully resolved answers. No host credential or executable inspection.
     resolved={'commands':commands,'project':str(root),'include':args.include,'exclude':args.exclude,
               'output':str(_path(args.output,cwd)),'inputs':input_records,'remote_input_files':[str(p) for p in args.remote_inputs],
@@ -333,6 +382,11 @@ def guide(args, arguments, cli_parser):
                  'checkpoints':[args.checkpoint] if args.checkpoint else [],'logs':args.log},
               'limits':{'timeout_seconds':args.timeout,'max_seconds':args.max_seconds,'max_runtimes':args.max_runtimes,'seed':args.seed},
               'execution':{'runtime_version':args.runtime_version,'provider_backend':args.provider_backend}}
+    if named:
+        del resolved['commands']
+        resolved['environments'] = args.environments
+        resolved['steps'] = args.steps
+    if args.private_inputs: resolved['private_inputs']=args.private_inputs
     if args.artifact_group: resolved['outputs']['completed']=args.artifact_group
     if args.name: resolved['name']=args.name
     if args.isolated_python: resolved['environment']['isolated_python']=args.isolated_python

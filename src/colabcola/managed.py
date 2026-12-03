@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import zipfile
 from .console import ConsoleUI, emit_json
 from .lifecycle import TERMINAL, prepare, supervise, verify_final, recover_terminal_final
+from .failed_output_diagnostics import COMPLETED_OUTPUT_HINT, failed_output_recovery
 from .lifecycle_io import (LifecycleError, atomic, digest, encoded, read_regular, verified_inputs,
                            safe_file, ARTIFACT_BYTES, MAX_MEMBERS)
 
@@ -22,6 +23,8 @@ _EVENT_LABELS = {
     "runtime_bootstrapped": "Runtime: worker started",
     "logs_verified": "Logs: verified snapshot available",
     "final_artifacts_verified": "Artifacts: verified from Drive",
+    "final_reconciliation_pending": "Artifacts: worker finished; reconciling final commit",
+    "final_reconciliation_exhausted": "Artifacts: final commit unavailable after reconciliation",
     "cleanup_requested": "Cleanup: releasing owned runtime",
     "owned_runtime_released": "Cleanup: owned runtime released",
     "run_finished": "Run: finished",
@@ -125,7 +128,53 @@ class Progress:
                 # The journal retains *every* historical preflight, including an
                 # earlier refusal before the user explicitly allowed a runtime.
                 # A recovered failure must not look like a new launch failure.
-                if not name.startswith("preflight_"):
+                if name == "host_memory_pressure":
+                    level = event["level"]
+                    self.say(f"Warning: {'Severe' if level == 'critical' else 'Elevated'} host memory pressure")
+                    sample = event["telemetry"]
+                    if sample["memory_total_bytes"] is not None:
+                        self.say(f"Host RAM available: {sample['memory_available_bytes'] / 1024**3:.2f} / "
+                                 f"{sample['memory_total_bytes'] / 1024**3:.2f} GiB")
+                    if sample["psi"]:
+                        self.say("Memory PSI avg10: " + ", ".join(
+                            f"{key.removesuffix('_avg10')}={value:.2f}%"
+                            for key, value in sorted(sample["psi"].items())))
+                    if any(key in event["conditions"] for key in ("oom", "oom_kill", "oom_group_kill")):
+                        self.say("Host memory: cgroup OOM event counter increased; workload cause not established")
+                    self.say("Consider requesting high_mem or reducing workload host-memory consumption.")
+                elif name == "host_memory_pressure_cleared":
+                    self.say("Host memory: pressure warning cleared by fresh telemetry")
+                elif name in ("workload_failure_observed", "workload_execution_updated"):
+                    facts = event["execution"]
+                    if name == "workload_failure_observed":
+                        self.say("Workload: " + facts["reason"] + "; preserving diagnostic artifacts")
+                        if facts["timeout_fired"]:
+                            self.say(f"Workload timeout fired (configured {facts['timeout_seconds']} s)")
+                    if event["execution_phase"] == "teardown_complete":
+                        self.say("Workload teardown: leader reaped" if facts.get("leader_reaped")
+                                 else "Workload teardown: leader termination not confirmed")
+                    for channel in ("stdout", "stderr"):
+                        detail = facts.get(channel, {})
+                        for sink in ("reader", "display"):
+                            if detail.get(sink) == "failed":
+                                self.say(f"Workload {channel} {sink} failed: {detail.get(sink + '_error', 'unknown')}")
+                elif name == "runtime_status_unavailable_observed":
+                    self.say(f"Warning: Owned runtime status unavailable ({event['signal']}); "
+                             f"monitoring grace {event['grace_seconds']:g} s for owned-status-path failures")
+                elif name == "runtime_status_restored":
+                    self.say(f"Runtime: status access restored after {event['elapsed_seconds']:.1f} s")
+                elif name == "runtime_status_monitoring_exhausted":
+                    self.say(f"Runtime: status monitoring stopped after {event['elapsed_seconds']:.1f} s "
+                             f"({event['stop_trigger']}); cause not confirmed")
+                    if event.get("suspected_cause") == "host_memory_exhaustion":
+                        self.say("Warning: Recent critical host-memory pressure suggests memory exhaustion; "
+                                 "consider high_mem or reducing host-memory consumption")
+                    sample = event.get("last_host_memory", {})
+                    if sample.get("memory_total_bytes") is not None:
+                        self.say(f"Last verified host RAM available: {sample['memory_available_bytes'] / 1024**3:.2f} / "
+                                 f"{sample['memory_total_bytes'] / 1024**3:.2f} GiB "
+                                 f"({sample['age_seconds']:.1f} s old)")
+                elif not name.startswith("preflight_"):
                     self.say(_EVENT_LABELS.get(name, name.replace("_", " ")))
                 self.sequence = event["sequence"]
         if state.get("connectivity") == "unknown" and state.get("attention"):
@@ -206,11 +255,60 @@ def _verify_completed_outputs(snapshot, job_id):
                 raise LifecycleError("saved completed-output integrity failure")
 
 
+def _show_failed_output_recovery(report, plan, progress):
+    observed = report["observed"]
+    if observed is None:
+        progress.say("Excluded outputs: unknown; no reliable failed-job inventory is available.")
+    elif report["inventory_state"] == "partial" and observed["files"] == 0:
+        progress.say("Excluded outputs: unknown; partial inventory found no reliably observable files.")
+    else:
+        qualifier = "at least " if report["inventory_state"] == "partial" else ""
+        progress.say(f"Excluded from final archive: {qualifier}{observed['files']} declared files "
+                     f"({observed['bytes']} bytes observed).")
+        labels = {"recovered": "Recovered by completed groups (content verified)",
+                  "not_recovered": "Not recovered as completed outputs",
+                  "version_uncertain": "Recovered path, version unconfirmed",
+                  "unknown": "Completed-output recovery unknown"}
+        for status, label in labels.items():
+            counts = report["by_status"][status]
+            progress.say(f"Outputs: {label}: {counts['files']} files ({counts['bytes']} bytes observed).")
+        pending = [row for row in report["files"] if row["status"] != "recovered"]
+        for row in pending[:10]:
+            progress.say(f"Output {row['status']}: {row['path']} ({row['size']} bytes)")
+        if len(pending) > 10:
+            progress.say(f"Outputs: {len(pending) - 10} more; see output_recovery in the JSON summary.")
+        if report["inventory_state"] == "partial":
+            progress.say("Outputs: inventory is partial; counts cover observed paths only.")
+        if pending:
+            progress.say("Outputs: classification covers current-attempt completed-output copies only; "
+                         "declared logs and checkpoints are recovered separately.")
+    if report["inventory_limitations"]:
+        progress.say("Outputs: inventory limitations: " + ", ".join(report["inventory_limitations"]))
+    if plan.get("artifact_groups"):
+        evidence = report["completed_output_evidence"]
+        if evidence == "pending":
+            progress.say("Outputs: terminal completed-output recovery is pending; "
+                         "reconnect to the same workspace to retry without allocating.")
+        elif evidence == "unconfirmed":
+            progress.say("Outputs: no authoritative terminal completed-output receipt is available; "
+                         "unmatched versions remain unknown.")
+        elif evidence == "invalid":
+            progress.say("Outputs: terminal completed-output receipt is invalid; inspect saved evidence.")
+    if report.get("other_attempt_completed_snapshot") is not None:
+        progress.say("Outputs: the saved completed-output snapshot is from another attempt; "
+                     "it does not establish recovery of this attempt's version.")
+    if ((observed is not None and any(report["by_status"][key]["files"]
+                                       for key in ("not_recovered", "version_uncertain", "unknown")))
+            or report["inventory_state"] != "complete"):
+        progress.say("Hint: " + COMPLETED_OUTPUT_HINT)
+
+
 def _report_result(state, plan, directory, progress, *, existing=False):
     final_directory = state.get("final", {}).get("local_directory")
     intermediate_directory = state.get("artifacts", {}).get("local_directory")
     final_status = "missing"
     terminal_state = None
+    result = None
     if final_directory:
         try:
             result = verify_final(final_directory, plan["job_id"])
@@ -218,6 +316,13 @@ def _report_result(state, plan, directory, progress, *, existing=False):
             raise LifecycleError("final artifact bundle could not be verified; inspect the saved result directory") from None
         terminal_state = result.get("terminal_state")
         final_status = "verified"
+        if plan.get("private_inputs") and terminal_state == "success":
+            from .lifecycle_io import verify_private_input_result
+            try:
+                verify_private_input_result(plan["private_inputs"], result)
+            except LifecycleError:
+                final_status = "private_input_evidence_invalid"
+                progress.say("Private input verification evidence is incomplete or invalid")
         progress.say("Artifacts: final bundle verified at " + final_directory)
     else:
         progress.say("Final artifact bundle is not available locally; artifact recovery is incomplete")
@@ -236,11 +341,36 @@ def _report_result(state, plan, directory, progress, *, existing=False):
         progress.say("The journal records completion, but verified successful final artifacts are required for a successful command")
     progress.say("Result: " + ("SUCCESS - verified final artifacts" if success else
                "INCOMPLETE - inspect the journal and saved artifacts"))
-    emit_json({"state": state["phase"], "job_id": plan["job_id"], "run_dir": str(directory),
+    summary = {"state": state["phase"], "job_id": plan["job_id"], "run_dir": str(directory),
                       "result_directory": final_directory, "completed_artifact_directory": intermediate_directory,
                       "final_artifacts_status": final_status, "completed_outputs_status": completed_status,
                       "final_terminal_state": terminal_state, "viewing_existing_run": existing,
-                      "run_success": success, "reason": state.get("reason"), "hardware": state.get("hardware")}, indent=2)
+                      "run_success": success, "reason": state.get("reason"), "hardware": state.get("hardware")}
+    if not success:
+        output_recovery = failed_output_recovery(
+            state, plan, result, completed_verified=completed_status == "verified")
+        summary["output_recovery"] = output_recovery
+        _show_failed_output_recovery(output_recovery, plan, progress)
+    execution = state.get("execution_diagnostics")
+    if execution:
+        summary["execution_diagnostics"] = execution
+        progress.say("Workload diagnosis: " + execution["execution"]["reason"]
+                     + ("; final diagnostic bundle verified" if final_status == "verified"
+                        else "; final diagnostic bundle missing"))
+    diagnostics = state.get("runtime_diagnostics")
+    if diagnostics:
+        summary["runtime_diagnostics"] = diagnostics
+        progress.say("Runtime diagnosis: " + str(state.get("reason")) +
+                     "; suspected cause: " + str(diagnostics.get("suspected_cause", "unknown")))
+    elif (state.get("reason") == "runtime_lost_attempt_budget_exhausted"
+          and state.get("last_failure", {}).get("last_host_memory")):
+        summary["runtime_diagnostics"] = state["last_failure"]
+    if plan.get("private_inputs"):
+        transport = result.get("transport") if final_directory else None
+        summary["private_inputs"] = {"staging": state.get("private_input_staging", {}),
+                                     "restoration": (transport.get("private_inputs")
+                                                     if isinstance(transport, dict) else None)}
+    emit_json(summary, indent=2)
     return 0 if success else 3
 
 
@@ -324,6 +454,10 @@ def run_managed(command, invocation):
                 raise LifecycleError("resume-from does not match this journal; prepare a new --run-dir")
         if build_bundle(invocation).job_id != plan["job_id"]:
             raise LifecycleError("job changed; use a new --run-dir")
+        if invocation.spec.private_inputs:
+            from .private_inputs import plan_sources
+            if plan.get("private_input_sources") != plan_sources(invocation.spec):
+                raise LifecycleError("private input source bindings changed; use a new --run-dir")
         if str(directory) != plan["directory"]:
             raise LifecycleError("run directory moved across hosts")
         for key in ("gpu", "max_attempts", "max_seconds"):
@@ -355,9 +489,21 @@ def run_managed(command, invocation):
         count = plan["max_attempts"]
         progress.say(f"Run: {accelerator} | up to {count} "
                      f"{'runtime' if count == 1 else 'runtimes'} | {plan['max_seconds']}s total")
+    if "finalization_reserve_seconds" in plan:
+        progress.say(f"Workload budget: {plan['workload_timeout_seconds']}s | "
+                     f"finalization reserve: {plan['finalization_reserve_seconds']}s within total budget")
     progress.say(f"Provider: Google Colab ({plan.get('provider_backend', 'legacy')}) | "
                  f"runtime {plan.get('runtime_version', 'latest')} | "
                  f"high-memory {'on' if plan.get('high_mem', False) else 'off'}")
+    if plan.get("environments"):
+        progress.say("Environments: " + ", ".join(
+            name + " (Python " + definition["python"] + ")"
+            for name, definition in sorted(plan["environments"].items())))
+        progress.say("Steps: " + " -> ".join(
+            step["name"] + " [" + step["environment"] + "]" for step in plan["steps"]))
+    if plan.get("private_inputs"):
+        progress.say("Private inputs: " + str(len(plan["private_inputs"])) + " files, " +
+                     str(sum(e["bytes"] for e in plan["private_inputs"])) + " bytes (not embedded)")
     progress.say("Workspace: " + str(directory))
     if command.prepare_only:
         validate_prepared(plan)
@@ -371,6 +517,8 @@ def run_managed(command, invocation):
     if existing:
         if not state.get("final") and state.get("attempts"):
             progress.say("Checking Drive for late artifacts and saved logs from this existing run")
+        elif state.get("completed_output_reconciliation", {}).get("state") == "pending":
+            progress.say("Checking Drive for the terminal completed-output commit from this existing run")
         state = recover_terminal_final(directory, observer=progress)
         progress(state)
         return _report_result(state, plan, directory, progress, existing=True)
