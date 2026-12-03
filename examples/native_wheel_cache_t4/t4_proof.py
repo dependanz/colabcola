@@ -157,6 +157,13 @@ def verify_one(suite, case):
     stages = {row["name"]: row for row in environment["stages"]}
     packages = sorted((item["name"], item["version"]) for item in facts["packages"])
     conda = conda_inventory(facts["conda_packages"])
+    require(any(row[0] == "python" for row in conda), "resolved Conda inventory is missing Python")
+    toolchain = dict(report["toolchain"])
+    # Conda rewrites the executable's embedded prefix. The control uses a different job path,
+    # so compare the Python archive across jobs and keep the exact executable hash in the probe
+    # for the same-job cold/warm comparison.
+    require(re.fullmatch("[0-9a-f]{64}", toolchain.pop("interpreter_sha256", "")),
+            "Python executable hash was not recorded")
     native = None
     if case == "control":
         build = stages.get("pip-requirements-1", {})
@@ -178,7 +185,7 @@ def verify_one(suite, case):
             "elapsed_setup_seconds": environment["elapsed_seconds"], "allocated_seconds": allocated,
             "native_wheel": native, "probe": report,
             "baseline_facts": {"release": release, "packages": packages, "conda": conda,
-                               "toolchain": report["toolchain"], "host": report["host"]},
+                               "toolchain": toolchain, "host": report["host"]},
             "control_build_seconds": stages["pip-requirements-1"]["elapsed_seconds"] if case == "control" else None}
 
 

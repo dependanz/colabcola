@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest import mock
+import zipfile
 
 from colabcola.cli import main as colabcola
 from examples.native_wheel_cache_t4 import t4_proof
@@ -78,6 +79,49 @@ class T4ProofTests(unittest.TestCase):
             t4_proof.require_match(proof, dict(candidate, baseline_facts={"release": "image-b"}))
         with self.assertRaisesRegex(ValueError, "raster output differs"):
             t4_proof.require_match(proof, dict(candidate, probe={"numerics": {"pixels": 132}}))
+
+    def test_matching_accounts_for_conda_python_relocation(self):
+        python = {"name": "python", "version": "3.12.16", "build_string": "h5f976f7_0_cpython",
+                  "sha256": "a" * 64}
+        environment = {"elapsed_seconds": 10, "facts": {"packages": [], "conda_packages": [python]},
+                       "stages": [{"name": "pip-requirements-1", "state": "success", "elapsed_seconds": 2}]}
+        result = {"runtime": {"image_release": "image-a"},
+                  "environment": {"environments": {"environments": {"probe": environment}}}}
+        state = {"hardware": {"gpus": [{"name": "Tesla T4"}]}}
+        probe = {"trial": "b" * 32, "host": {},
+                 "numerics": {"backward_passed": True, "covered_pixels": 128, "raster_sha256": "c" * 64},
+                 "toolchain": {"python": "3.12.16", "soabi": "cpython-312-x86_64-linux-gnu",
+                               "interpreter_sha256": "d" * 64}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "project").mkdir()
+            (root / "project" / "trial.txt").write_text(probe["trial"], encoding="ascii")
+
+            def verify_control(run_id):
+                attempt = {"allocation_id": run_id, "endpoint": run_id}
+                plan = {"job_id": run_id, "run_id": run_id}
+                with zipfile.ZipFile(root / "artifacts.zip", "w") as archive:
+                    archive.writestr("outputs/probe.json", json.dumps(probe))
+                with mock.patch.object(t4_proof, "prepared_plan", return_value=(root, plan, None)), \
+                        mock.patch.object(t4_proof, "verified_run", return_value=(state, attempt, root, result, 12)):
+                    return t4_proof.verify_one(root, "control")
+
+            before = verify_control("first")
+            probe["toolchain"]["interpreter_sha256"] = "e" * 64
+            after = verify_control("second")
+            self.assertNotEqual(before["probe"]["toolchain"], after["probe"]["toolchain"])
+            t4_proof.require_match(before, after)
+            probe["toolchain"]["soabi"] = "different-abi"
+            with self.assertRaisesRegex(ValueError, "compatibility differs in toolchain"):
+                t4_proof.require_match(before, verify_control("second"))
+            probe["toolchain"]["soabi"] = after["probe"]["toolchain"]["soabi"]
+            python["sha256"] = "f" * 64
+            with self.assertRaisesRegex(ValueError, "compatibility differs in conda"):
+                t4_proof.require_match(before, verify_control("second"))
+            environment["facts"]["conda_packages"] = [dict(python, name="another-package")]
+            with self.assertRaisesRegex(ValueError, "Conda inventory is missing Python"):
+                verify_control("second")
 
     def test_savings_count_cold_publication_overhead(self):
         measured = compare(60, 80, 50, warm_reuses=2)
