@@ -290,6 +290,12 @@ a general build-once command separately from the initial provisioning contract.
   corrupt or unavailable data fallback, malicious references, interrupted
   publication, deadline and size bounds, standalone bypass, unchanged legacy
   recipes, owned release and no credential leakage. Ubuntu/Windows CI.
+  The real Linux fixture also exercises Drive access denial, interrupted index
+  publication followed by a cold retry, edited native source, and an installed
+  binary whose hash differs from the admitted wheel. A failed dependency check
+  after a cold install and a failed installed hash after a warm install must
+  both prevent workload execution and publication. The standard regression
+  matrix installs the JSON Schema test dependency to exercise the recipe schema.
 - Bounded CPU acceptance, then separate fresh T4 allocations for matched
   uncached control, cold wheel build/publish, and warm wheel restore/install.
   Require actual resolved compatibility, identical cold/warm wheel digest and

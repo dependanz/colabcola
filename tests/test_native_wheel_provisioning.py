@@ -1,4 +1,4 @@
-"""M2b: recipe-to-provisioning integration with real native build/install.
+"""Offline recipe-to-provisioning acceptance with real native build/install.
 
 The local rehearsal replaces the Colab allocation and micromamba package
 solver with a fresh venv and a synthetic conda inventory. Pip, the PEP 517
@@ -20,6 +20,7 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+import urllib.error
 import zipfile
 
 from colabcola import build_bundle, build_notebook, lifecycle_io as lio
@@ -270,7 +271,8 @@ Path("outputs/result.json").write_text(json.dumps({
     def storage(self, parent, token):
         return lio.NativeWheelCacheStorage(parent, token, store_factory=self.drive.factory)
 
-    def execute(self, artifact, stem, *, managed=True, release="fixture-selective-A"):
+    def execute(self, artifact, stem, *, managed=True, release="fixture-selective-A",
+                expected_state="success"):
         if self.content.exists():
             shutil.rmtree(self.content)
         document = json.loads(artifact.notebook_bytes)
@@ -295,13 +297,22 @@ Path("outputs/result.json").write_text(json.dumps({
         with mock.patch.dict(os.environ, {"COLAB_RELEASE_TAG": release, "PRIVATE_FIXTURE_TOKEN": "test-lease"}), \
              mock.patch.object(worker, "NativeWheelCacheStorage", side_effect=self.storage), \
              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            worker.execute_notebook(control / "worker.json")
+            if expected_state == "success":
+                worker.execute_notebook(control / "worker.json")
+            else:
+                with self.assertRaisesRegex(RuntimeError, f"colabcola job ended in {expected_state};"):
+                    worker.execute_notebook(control / "worker.json")
         root = self.content / "colabcola/results" / artifact.bundle.job_id
         result = verify_final(root, artifact.bundle.job_id)
-        self.assertEqual(result["terminal_state"], "success", result.get("failure"))
+        self.assertEqual(result["terminal_state"], expected_state, result.get("failure"))
         self.assertNotIn("test-lease", json.dumps(result))
         report = result["environment"]["environments"]["environments"]["work"]["native_wheels"][0]
         with zipfile.ZipFile(root / "artifacts.zip") as archive:
+            if expected_state != "success":
+                self.assertEqual(archive.namelist(), ["result.json"])
+                self.assertEqual(result["steps"], [])
+                self.assertEqual(result["failure"]["environment"], "work")
+                return report, result
             output = json.loads(archive.read("outputs/result.json"))
         self.assertEqual(output["sha256"], report["installed"]["native_files"][0]["sha256"])
         return report, output
@@ -333,6 +344,20 @@ Path("outputs/result.json").write_text(json.dumps({
         self.assertFalse(fallback["published"])
         self.assertEqual(third["value"], 17)
         self.drive.corrupt.clear()
+
+        def deny_drive(req, timeout):
+            raise urllib.error.HTTPError(req.full_url, 403, "fixture access denied", {}, None)
+
+        with mock.patch.object(self.drive, "request", side_effect=deny_drive) as unavailable:
+            denied, recovered = self.execute(artifact, "unavailable")
+        unavailable.assert_called()
+        self.assertEqual(denied["state"], "rebuild", denied)
+        self.assertEqual(denied["key"], cold["key"])
+        self.assertEqual(denied["reason"], "DriveAccessUnavailable")
+        self.assertTrue(denied["built"])
+        self.assertFalse(denied["published"])
+        self.assertEqual(recovered["value"], 17)
+
         changed, fourth = self.execute(artifact, "release-change", release="fixture-selective-B")
         self.assertEqual(changed["state"], "miss", changed)
         self.assertNotEqual(changed["key"], cold["key"])
@@ -345,14 +370,98 @@ Path("outputs/result.json").write_text(json.dumps({
         self.assertNotIn("key", standalone)
         self.assertEqual(len(self.drive.events), before)
         self.assertEqual(fifth["value"], 17)
-        self.assertEqual(len(_NATIVE_BUILDS), 4)
-        self.assertEqual(len(_NATIVE_INSTALLS), 5)
+        original_source = self.project / "native/native.c"
+        original_source.write_text(_C_SOURCE.replace("PyLong_FromLong(17)", "PyLong_FromLong(29)"),
+                                   encoding="utf-8")
+        updated = build_notebook(pack(self.root, self.project, "source-change"))
+        source_change, updated_output = self.execute(updated, "source-change")
+        self.assertEqual(source_change["state"], "miss", source_change)
+        self.assertNotEqual(source_change["key"], cold["key"])
+        self.assertNotEqual(source_change["wheel"]["sha256"], cold["wheel"]["sha256"])
+        self.assertTrue(source_change["built"])
+        self.assertEqual(updated_output["value"], 29)
+        self.assertEqual(len(_NATIVE_BUILDS), 6)
+        self.assertEqual(len(_NATIVE_INSTALLS), 7)
         print("SELECTIVE CACHE EVIDENCE", json.dumps({
             "cold": {k: v for k, v in cold.items() if k != "runtime_fingerprint"},
             "warm": {k: v for k, v in warm.items() if k != "runtime_fingerprint"},
             "fallback_state": fallback["state"], "release_change": changed["state"],
+            "unavailable_drive": denied["state"], "source_change": source_change["state"],
             "standalone": standalone["state"], "builds": len(_NATIVE_BUILDS),
             "installs": len(_NATIVE_INSTALLS)}, sort_keys=True))
+
+
+    def test_interrupted_index_publication_does_not_expose_a_hit(self):
+        artifact = build_notebook(pack(self.root, self.project, "job"))
+        index_kind = lio.NATIVE_WHEEL_CACHE_KIND_PREFIX + "commit"
+        self.drive.fail_kind = index_kind
+        first, output = self.execute(artifact, "interrupted")
+        self.assertEqual(output["value"], 17)
+        self.assertTrue(first["built"])
+        self.assertFalse(first["published"])
+        self.assertEqual(first["publish_error"], "DriveAccessUnavailable")
+        kinds = {obj["appProperties"]["cc_kind"] for obj in self.drive.objects.values()}
+        self.assertIn(lio.PRIVATE_ASSET_KIND_PREFIX + "commit", kinds)
+        self.assertNotIn(index_kind, kinds)
+
+        self.drive.fail_kind = None
+        retry, retried_output = self.execute(artifact, "retry-publication")
+        self.assertEqual(retry["state"], "miss", retry)
+        self.assertEqual(retry["key"], first["key"])
+        self.assertTrue(retry["built"])
+        self.assertTrue(retry["published"], retry)
+        self.assertEqual(retried_output["value"], output["value"])
+        self.assertEqual(len(_NATIVE_BUILDS), 2)
+        self.assertEqual(len(_NATIVE_INSTALLS), 2)
+
+    def test_cold_dependency_check_failure_stops_execution_and_publication(self):
+        backend_path = self.project / "native/fixture_backend.py"
+        backend_path.write_text(_BACKEND.replace(
+            r"Name: cc-native-probe\nVersion: 1.0\n",
+            r"Name: cc-native-probe\nVersion: 1.0\nRequires-Dist: cc-fixture-dependency-unavailable==9999\n"),
+            encoding="utf-8")
+        artifact = build_notebook(pack(self.root, self.project, "job"))
+        failed, result = self.execute(artifact, "broken-dependency", expected_state="environment_failed")
+        self.assertEqual(failed["state"], "failed")
+        self.assertTrue(failed["built"])
+        self.assertIn("install_seconds", failed)
+        self.assertIn("check native wheel dependencies failed", result["failure"]["message"])
+        self.assertIn("cc-fixture-dependency-unavailable", result["failure"]["message"])
+        self.assertFalse(failed["published"])
+        self.assertFalse(any(event[0] == "put" for event in self.drive.events))
+        self.assertEqual(len(_NATIVE_BUILDS), 1)
+        self.assertEqual(len(_NATIVE_INSTALLS), 1)
+
+    def test_warm_installed_hash_failure_stops_without_rebuilding(self):
+        artifact = build_notebook(pack(self.root, self.project, "job"))
+        cold, _ = self.execute(artifact, "cold")
+        self.assertTrue(cold["published"], cold)
+        before = len(self.drive.events)
+        run = fixture_manager_run
+        changed = []
+
+        def corrupt_installed_library(argv, **kwargs):
+            result = run(argv, **kwargs)
+            if "pip" in argv and "install" in argv and argv[-1].endswith(".whl"):
+                prefix = Path(kwargs["env"]["CONDA_PREFIX"])
+                installed, = prefix.rglob("_cc_selective_probe*.so")
+                body = installed.read_bytes()
+                installed.write_bytes(body[:-1] + bytes([body[-1] ^ 1]))
+                changed.append(installed)
+            return result
+
+        with mock.patch(__name__ + ".fixture_manager_run", side_effect=corrupt_installed_library):
+            failed, result = self.execute(artifact, "wrong-installed-hash", expected_state="environment_failed")
+        self.assertEqual(len(changed), 1)
+        self.assertEqual(failed["state"], "failed")
+        self.assertEqual(failed["wheel"], cold["wheel"])
+        self.assertEqual(failed["key"], cold["key"])
+        self.assertIn("installed native library hash differs", result["failure"]["message"])
+        self.assertFalse(failed["built"])
+        self.assertFalse(failed["published"])
+        self.assertFalse(any(event[0] == "put" for event in self.drive.events[before:]))
+        self.assertEqual(len(_NATIVE_BUILDS), 1)
+        self.assertEqual(len(_NATIVE_INSTALLS), 2)
 
 
 if __name__ == "__main__":
