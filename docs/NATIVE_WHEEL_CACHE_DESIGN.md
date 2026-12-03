@@ -1,9 +1,10 @@
 # Selective native-wheel cache design (#51)
 
-Status: M0, M1 and M2a accepted. M2b passed regression CI #161 on Ubuntu and
-Windows, including Ubuntu's real native build and reuse rehearsal. The CI
-merge commit and M2b feature head have the same source tree. The separate
-danziepc WSL transcript is outstanding.
+Status: selective native-wheel provisioning, prefix-cache phase telemetry and
+offline acceptance are implemented. The live CPU cold/warm proof and the
+[matched T4 benchmark](../examples/native_wheel_cache_t4/README.md#accepted-live-result)
+passed. The T4 result covers one matched uncached, cold and warm triplet.
+
 Baseline: dev 9b675d28ba2b58d4ba0da5de048272ea720c32b8, integrated acceptance
 PR #56. Keep the original G1, G2 and G4 evidence intact.
 
@@ -62,9 +63,9 @@ automatic deletion. Drive metadata/hash verification is integrity/scope
 checking within the authorized account, not a signed software publisher trust
 system.
 
-## M2: explicit recipe and build integration (planned)
+## M2: explicit recipe and build integration
 
-Proposed per-environment syntax, subject to tests:
+Per-environment recipe syntax:
 
 ```toml
 [environments.train]
