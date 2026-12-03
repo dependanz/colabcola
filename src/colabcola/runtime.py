@@ -1560,6 +1560,9 @@ if _COLABCOLA_TERMINAL_STATE is None:
             environment_deadline = time.time() + COLABCOLA_MANIFEST["run"]["timeout_seconds"]
         if time.time() >= environment_deadline:
             raise TimeoutError("environment setup has no time remaining before finalization reserve")
+        release = os.environ.get("COLAB_RELEASE_TAG", "")
+        if re.fullmatch(r"[A-Za-z0-9_.-]{1,160}", release):
+            _COLABCOLA_RUNTIME_FACTS["image_release"] = release
         environment_root = COLABCOLA_CONTENT_ROOT / "colabcola" / "environments" / COLABCOLA_JOB_ID
         if environment_root.exists():
             shutil.rmtree(environment_root)

@@ -33,26 +33,32 @@ def main():
                         help="reuse count for the net savings calculation (default: 1)")
     args = parser.parse_args()
 
-    cold_overhead = args.cold_seconds - args.uncached_seconds
-    warm_savings = args.uncached_seconds - args.warm_seconds
-    break_even = max(0, cold_overhead // warm_savings + 1) if warm_savings > 0 else None
-    net_savings = args.warm_reuses * warm_savings - cold_overhead
     try:
-        net_seconds = float(net_savings)
+        report = compare(args.uncached_seconds, args.cold_seconds, args.warm_seconds, args.warm_reuses)
     except OverflowError:
         parser.error("the requested reuse count produces a savings value too large to report")
+    print(json.dumps(report, indent=2))
 
-    report = {
-        "uncached_seconds": float(args.uncached_seconds),
-        "cold_seconds": float(args.cold_seconds),
-        "warm_seconds": float(args.warm_seconds),
+
+def compare(uncached_seconds, cold_seconds, warm_seconds, warm_reuses):
+    uncached_seconds, cold_seconds, warm_seconds = (
+        value if isinstance(value, Fraction) else seconds(value)
+        for value in (uncached_seconds, cold_seconds, warm_seconds)
+    )
+    cold_overhead = cold_seconds - uncached_seconds
+    warm_savings = uncached_seconds - warm_seconds
+    break_even = max(0, cold_overhead // warm_savings + 1) if warm_savings > 0 else None
+    net_savings = warm_reuses * warm_savings - cold_overhead
+    return {
+        "uncached_seconds": float(uncached_seconds),
+        "cold_seconds": float(cold_seconds),
+        "warm_seconds": float(warm_seconds),
         "observed_cold_overhead_seconds": float(cold_overhead),
         "signed_warm_savings_seconds": float(warm_savings),
         "break_even_warm_reuses": break_even,
-        "evaluated_warm_reuses": args.warm_reuses,
-        "net_savings_seconds": net_seconds,
+        "evaluated_warm_reuses": warm_reuses,
+        "net_savings_seconds": float(net_savings),
     }
-    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":

@@ -67,9 +67,7 @@ def require_admission(preflight, plan):
             "preflight evidence does not bind the exact prepared plan")
 
 
-def verify_one(suite, case):
-    workspace = suite / case
-    journal, plan = prepared_plan(workspace)
+def verified_run(workspace, journal, plan, step_name):
     state = load(journal / "state.json")
     receipt = load(workspace / "cli-exit.json")
     require(receipt["exit_code"] == 0 and receipt["job_id"] == plan["job_id"]
@@ -86,16 +84,25 @@ def verify_one(suite, case):
             == events.count("owned_runtime_released") == 1
             and events.index("final_artifacts_verified") < events.index("owned_runtime_released"),
             "one owned allocation and verified release were not established")
-    require(state["hardware"]["requested_gpu"] == "NONE" and state["hardware"]["gpus"] == [],
-            "CPU hardware evidence differs")
+    require(state["hardware"]["state"] == "passed" and state["hardware"]["requested_gpu"] == plan["gpu"],
+            "runtime hardware evidence differs")
     snapshot = state["final"]
     require(snapshot_identity_valid(snapshot, plan, 1, "final"), "final snapshot identity differs")
     recovered = Path(snapshot["local_directory"])
     require(recovered == journal / "artifacts" / snapshot["sha256"], "unexpected final recovery path")
     result = verify_final(recovered, plan["job_id"])
     step, = result["steps"]
-    require(result["terminal_state"] == "success" and step["name"] == "check-cpu-wheel"
-            and step["exit_code"] == 0 and step["state"] == "success", "CPU native workload failed")
+    require(result["terminal_state"] == "success" and step["name"] == step_name
+            and step["exit_code"] == 0 and step["state"] == "success", "native workload failed")
+    release_time = next(row["time"] for row in state["events"] if row["event"] == "owned_runtime_released")
+    return state, attempt, recovered, result, release_time - attempt["allocated_at"]
+
+
+def verify_one(suite, case):
+    workspace = suite / case
+    journal, plan = prepared_plan(workspace)
+    state, attempt, recovered, result, allocated_seconds = verified_run(workspace, journal, plan, "check-cpu-wheel")
+    require(state["hardware"]["gpus"] == [], "CPU hardware evidence differs")
     environment = result["environment"]["environments"]["environments"]["probe"]
     native, = environment["native_wheels"]
     installed, = native["installed"]["native_files"]
@@ -107,11 +114,10 @@ def verify_one(suite, case):
             and report["library_sha256"] == installed["sha256"]
             and report["library_bytes"] == installed["bytes"],
             "recovered numerical output or installed library identity differs")
-    release_time = next(row["time"] for row in state["events"] if row["event"] == "owned_runtime_released")
     return {"case": case, "job_id": plan["job_id"], "run_id": plan["run_id"],
             "allocation_id": attempt["allocation_id"], "endpoint": attempt["endpoint"],
             "elapsed_setup_seconds": environment["elapsed_seconds"],
-            "allocated_seconds": release_time - attempt["allocated_at"],
+            "allocated_seconds": allocated_seconds,
             "native_wheel": native, "probe": report}
 
 
@@ -170,6 +176,18 @@ def assert_unlaunched(workspace, journal, plan):
             "previous CLI receipt disagrees with the prepared plan")
 
 
+def launch_prepared(command, work, journal, plan):
+    assert_unlaunched(work, journal, plan)
+    subprocess.run(command + ["--preflight-only"], check=True)
+    assert_unlaunched(work, journal, plan)
+    preflight = load(journal / "state.json")["preflight"]
+    approval = digest(encoded(plan))
+    require_admission(preflight, plan)
+    with (work / "m5-launch-intent.json").open("x", encoding="utf-8") as f:
+        json.dump({"plan_sha256": approval, "preflight": preflight}, f)
+    subprocess.run(command + ["--approve", approval], check=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("prepare", "run", "verify"))
@@ -205,14 +223,7 @@ def main():
         if args.action == "prepare":
             print(f"M5 CPU prepared job {plan['job_id']} with no allocation.", flush=True)
             return
-        subprocess.run(command + ["--preflight-only"], check=True)
-        assert_unlaunched(work, journal, plan)
-        preflight = load(journal / "state.json")["preflight"]
-        approval = digest(encoded(plan))
-        require_admission(preflight, plan)
-        with (work / "m5-launch-intent.json").open("x", encoding="utf-8") as f:
-            json.dump({"plan_sha256": approval, "preflight": preflight}, f)
-        subprocess.run(command + ["--approve", approval], check=True)
+        launch_prepared(command, work, journal, plan)
         verify(suite, args.case)
     except (OSError, TypeError, ValueError, KeyError, LifecycleError, subprocess.CalledProcessError) as exc:
         raise SystemExit(f"M5 CPU incomplete: {exc}") from exc
