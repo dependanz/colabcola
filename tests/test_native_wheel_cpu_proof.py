@@ -50,6 +50,19 @@ class CpuProofTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "prior launch"):
                     cpu_proof.main()
 
+    def test_cold_accepts_verified_deduplication_and_reports_publication_failure(self):
+        native = {"state": "miss", "built": True, "published": True,
+                  "publication_state": "published", "wheel": {"bytes": 10}}
+        for uploaded in (0, 5, 10):
+            with self.subTest(uploaded=uploaded):
+                cpu_proof.require_cold({"native_wheel": dict(native, confirmed_uploaded_bytes=uploaded)})
+        for uploaded in (None, True, -1, 11):
+            with self.subTest(uploaded=uploaded), self.assertRaisesRegex(ValueError, "uploaded="):
+                cpu_proof.require_cold({"native_wheel": dict(native, confirmed_uploaded_bytes=uploaded)})
+        failed = {"state": "miss", "built": True, "published": False, "publish_error": "TimeoutError"}
+        with self.assertRaisesRegex(ValueError, "publish_error=TimeoutError"):
+            cpu_proof.require_cold({"native_wheel": failed})
+
     def test_warm_requires_a_hit_and_identical_artifacts_on_a_distinct_runtime(self):
         native = {"state": "miss", "built": True, "published": True, "publication_state": "published",
                   "confirmed_uploaded_bytes": 10, "key": "a" * 64, "wheel": {"bytes": 10, "sha256": "b" * 64},

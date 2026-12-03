@@ -117,10 +117,15 @@ def verify_one(suite, case):
 
 def require_cold(cold):
     native = cold["native_wheel"]
+    uploaded = native.get("confirmed_uploaded_bytes")
+    # A new verified index can reference verified chunks already in Drive.
     require(native["state"] == "miss" and native["built"] is True and native["published"] is True
-            and native["publication_state"] == "published"
-            and native["confirmed_uploaded_bytes"] == native["wheel"]["bytes"],
-            "cold run did not verify a newly published wheel")
+            and native.get("publication_state") == "published"
+            and type(uploaded) is int and 0 <= uploaded <= native["wheel"]["bytes"],
+            "cold run did not verify a newly published wheel"
+            f" (state={native['state']}, reason={native.get('reason')}, "
+            f"publication_state={native.get('publication_state')}, "
+            f"publish_error={native.get('publish_error')}, uploaded={uploaded})")
 
 
 def require_warm(cold, warm):
