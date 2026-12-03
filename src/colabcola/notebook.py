@@ -149,6 +149,7 @@ def _notebook_document(bundle: Bundle, chunks: tuple[str, ...]) -> dict[str, obj
             named_environments=bool(manifest.get("environments")),
             private_inputs=bool(manifest.get("private_inputs")),
             environment_cache=any(e.get("cache") is True for e in manifest.get("environments", {}).values()),
+            native_wheel_cache=any(e["pip"].get("cached_builds") for e in manifest.get("environments", {}).values()),
         )
     )
 

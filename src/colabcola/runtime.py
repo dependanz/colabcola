@@ -1560,6 +1560,9 @@ if _COLABCOLA_TERMINAL_STATE is None:
             environment_deadline = time.time() + COLABCOLA_MANIFEST["run"]["timeout_seconds"]
         if time.time() >= environment_deadline:
             raise TimeoutError("environment setup has no time remaining before finalization reserve")
+        release = os.environ.get("COLAB_RELEASE_TAG", "")
+        if re.fullmatch(r"[A-Za-z0-9_.-]{1,160}", release):
+            _COLABCOLA_RUNTIME_FACTS["image_release"] = release
         environment_root = COLABCOLA_CONTENT_ROOT / "colabcola" / "environments" / COLABCOLA_JOB_ID
         if environment_root.exists():
             shutil.rmtree(environment_root)
@@ -1575,6 +1578,17 @@ if _COLABCOLA_TERMINAL_STATE is None:
                 _COLABCOLA_CACHE_IMPLEMENTATION,
                 _COLABCOLA_RUNTIME_FACTS.get("resource_check", {}),
                 environment_deadline, COLABCOLA_MANIFEST["run"]["timeout_seconds"],
+            )
+        if any(e["pip"].get("cached_builds") for e in COLABCOLA_MANIFEST["environments"].values()):
+            wheel_options["native_wheel_context"] = NativeWheelCacheContext(
+                globals().get("COLABCOLA_NATIVE_WHEEL_CACHE_STORAGE"),
+                dict(COLABCOLA_MANIFEST, job_id=COLABCOLA_JOB_ID),
+                _COLABCOLA_NATIVE_WHEEL_IMPLEMENTATION,
+                _COLABCOLA_RUNTIME_FACTS.get("resource_check", {}),
+                environment_deadline, COLABCOLA_MANIFEST["run"]["timeout_seconds"],
+                fingerprint=_cc_cache_runtime_fingerprint,
+                command=_colabcola_environment_command, run=_colabcola_env_run,
+                scratch_root=environment_root / "native-wheel-builds",
             )
         descriptors, environment_facts = _colabcola_prepare_environments(
             COLABCOLA_MANIFEST["environments"], COLABCOLA_MANIFEST["environment_manager"],
@@ -1724,12 +1738,20 @@ def _checkpoint_source(enabled):
 
 
 def _named_runtime_sources(*, drive: bool, remote_inputs: bool, environment_cache: bool = False,
-                           durable_checkpoints: bool = True) -> tuple[tuple[str, str], ...]:
+                           native_wheel_cache: bool = False, durable_checkpoints: bool = True) -> tuple[tuple[str, str], ...]:
     helper = Path(__file__).with_name("environment_runtime.py").read_text(encoding="utf-8-sig")
-    if environment_cache:
+    if environment_cache or native_wheel_cache:
         cache_source = Path(__file__).with_name("environment_cache.py").read_text(encoding="utf-8-sig")
         implementation = hashlib.sha256((cache_source + "\n" + helper + "\n" + _NAMED_ENVIRONMENT_SETUP).encode("utf-8")).hexdigest()
         helper = (cache_source + "\n" + helper + "\n_COLABCOLA_CACHE_IMPLEMENTATION = " + repr(implementation))
+    if native_wheel_cache:
+        native_source = Path(__file__).with_name("native_wheel_runtime.py").read_text(encoding="utf-8-sig")
+        # Include the actual storage protocol in the selective cache key so a
+        # changed transport/validation contract cannot reuse an old index.
+        storage_source = Path(__file__).with_name("lifecycle_io.py").read_text(encoding="utf-8-sig")
+        native_implementation = hashlib.sha256((native_source + "\n" + helper + "\n" +
+            _NAMED_ENVIRONMENT_SETUP + "\n" + storage_source).encode("utf-8")).hexdigest()
+        helper += "\n" + native_source + "\n_COLABCOLA_NATIVE_WHEEL_IMPLEMENTATION = " + repr(native_implementation)
     remote = _REMOTE_INPUTS_SOURCE if remote_inputs else ""
     cells = [
         ("preflight", (_GPU_CHECK_SOURCE + "\n" + _PREFLIGHT_SOURCE + "\n" + _NAMED_ENVIRONMENT_INITIALIZATION).strip()),
@@ -1760,11 +1782,13 @@ if _COLABCOLA_TERMINAL_STATE is None:
 '''
 
 
-def runtime_cell_sources(*, isolated=False, remote_inputs=True, named_environments=False, environment_cache=False, private_inputs=False) -> tuple[tuple[str, str], ...]:
+def runtime_cell_sources(*, isolated=False, remote_inputs=True, named_environments=False, environment_cache=False,
+                         native_wheel_cache=False, private_inputs=False) -> tuple[tuple[str, str], ...]:
     """Preserve cell groups while omitting unused remote-input code."""
     private = _PRIVATE_INPUTS_SOURCE + "\n" if private_inputs else ""
     if named_environments:
-        cells = _named_runtime_sources(drive=False, remote_inputs=remote_inputs, environment_cache=environment_cache)
+        cells = _named_runtime_sources(drive=False, remote_inputs=remote_inputs, environment_cache=environment_cache,
+                                       native_wheel_cache=native_wheel_cache)
         if private_inputs:
             # Inject after archive extraction and before public remote inputs or
             # any environment setup, without changing the legacy cell variants.
@@ -1782,11 +1806,11 @@ def runtime_cell_sources(*, isolated=False, remote_inputs=True, named_environmen
 
 
 def drive_runtime_cell_sources(*, isolated=False, remote_inputs=True, named_environments=False, environment_cache=False,
-                               durable_checkpoints=True) -> tuple[tuple[str, str], ...]:
+                               native_wheel_cache=False, durable_checkpoints=True) -> tuple[tuple[str, str], ...]:
     """Preserve controller cell groups while omitting unused download code."""
     if named_environments:
         return _named_runtime_sources(drive=True, remote_inputs=remote_inputs, environment_cache=environment_cache,
-                                      durable_checkpoints=durable_checkpoints)
+                                      native_wheel_cache=native_wheel_cache, durable_checkpoints=durable_checkpoints)
     remote = _REMOTE_INPUTS_SOURCE if remote_inputs else ""
     return (
         ("preflight", ((_ISOLATION_HELPERS + "\n" if isolated else "") + _GPU_CHECK_SOURCE + "\n" + _PREFLIGHT_SOURCE).strip()),

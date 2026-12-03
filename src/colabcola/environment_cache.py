@@ -5,6 +5,7 @@ No tar/ZIP extractor, symlink traversal, hardlink restoration or pickle is used.
 The storage interface only sees an identity key and two verified files; it is
 provided by the managed control process, never by the workload environment.
 """
+from contextlib import contextmanager
 import gzip
 import hashlib
 import json
@@ -32,6 +33,7 @@ _CC_CACHE_METADATA_BYTES = 8 * 1024**2
 _CC_CACHE_FREE_RESERVE = 128 * 1024**2
 _CC_CACHE_BLOCK = 1024**2
 _CC_CACHE_TRANSFER_SECONDS = 300
+_CC_CACHE_PREFLIGHT_SECONDS = 5
 # Linux /proc/cpuinfo names for the baseline and v2 x86-64 psABI features.
 # The x86-64 Linux host check also establishes the ordinary OS support for
 # baseline SSE and syscall. Do not infer a target from a wheel's platform tag.
@@ -320,7 +322,52 @@ def _cc_cache_header(stream, header):
     stream.write(raw)
 
 
-def _cc_cache_create_archive(prefix, archive, deadline):
+@contextmanager
+def _cc_cache_measure(timings, name):
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        if timings is not None:
+            timings[name] = time.monotonic() - started
+
+
+def _cc_cache_prefix_preflight(prefix, deadline):
+    """Find definite prefix limit violations without reading file contents."""
+    deadline = min(deadline, time.time() + _CC_CACHE_PREFLIGHT_SECONDS)
+    counts = {"entries": 0, "expanded_bytes": 0}
+
+    def visit(directory):
+        _cc_cache_remaining(deadline)
+        with os.scandir(directory) as children:
+            for child in children:
+                _cc_cache_remaining(deadline)
+                counts["entries"] += 1
+                if counts["entries"] > _CC_CACHE_FILES:
+                    return "entry_limit"
+                info = child.stat(follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode):
+                    counts["expanded_bytes"] += info.st_size
+                    if counts["expanded_bytes"] > _CC_CACHE_EXPANDED_BYTES:
+                        return "expanded_size_limit"
+                elif stat.S_ISDIR(info.st_mode):
+                    reason = visit(child.path)
+                    if reason:
+                        return reason
+        return None
+
+    if not stat.S_ISDIR(pathlib.Path(prefix).lstat().st_mode):
+        raise EnvironmentCacheError("cache prefix is missing or unsafe")
+    try:
+        reason = visit(prefix)
+    except TimeoutError:
+        return {**counts, "state": "unknown", "reason": "scan_deadline"}
+    if reason:
+        return {**counts, "state": "limit_exceeded", "reason": reason}
+    return {**counts, "state": "within_scan_limits"}
+
+
+def _cc_cache_create_archive(prefix, archive, deadline, *, timings=None):
     """Copy only a checked prefix. Hardlinked files become independent copies."""
     prefix = pathlib.Path(prefix)
     if prefix.is_symlink() or not prefix.is_dir():
@@ -384,8 +431,9 @@ def _cc_cache_create_archive(prefix, archive, deadline):
             stream.write(struct.pack(">I", 0))
         raw.flush()
         os.fsync(raw.fileno())
-    return {**_cc_cache_file_digest(archive, deadline, _CC_CACHE_ARCHIVE_BYTES),
-            "entries": count, "expanded_bytes": total}
+    with _cc_cache_measure(timings, "archive_digest_seconds"):
+        digest_record = _cc_cache_file_digest(archive, deadline, _CC_CACHE_ARCHIVE_BYTES)
+    return {**digest_record, "entries": count, "expanded_bytes": total}
 
 
 def _cc_cache_archive_record(value):
@@ -399,13 +447,14 @@ def _cc_cache_archive_record(value):
     return value
 
 
-def _cc_cache_extract_archive(archive, prefix, record, deadline):
+def _cc_cache_extract_archive(archive, prefix, record, deadline, *, timings=None):
     """Verify compressed identity, then extract to an owned sibling and rename."""
     record = _cc_cache_archive_record(record)
     prefix = pathlib.Path(prefix)
     if os.path.lexists(prefix):
         raise EnvironmentCacheError("cache restore prefix already exists")
-    actual = _cc_cache_file_digest(archive, deadline, _CC_CACHE_ARCHIVE_BYTES)
+    with _cc_cache_measure(timings, "archive_verify_seconds"):
+        actual = _cc_cache_file_digest(archive, deadline, _CC_CACHE_ARCHIVE_BYTES)
     if actual != {k: record[k] for k in ("bytes", "sha256")}:
         raise EnvironmentCacheError("cache archive SHA-256 or size mismatch")
     if shutil.disk_usage(prefix.parent).free < record["expanded_bytes"] + _CC_CACHE_FREE_RESERVE:
@@ -580,9 +629,9 @@ class EnvironmentCache:
             deadline = self._operation_deadline(True)
             with tempfile.TemporaryDirectory(prefix=".cache-download-", dir=self.root) as temporary:
                 local = pathlib.Path(temporary) / "snapshot"
-                transfer_started = time.monotonic()
-                found = self.storage.load(selected["key"], local, deadline)
-                report["lookup_download_seconds"] = time.monotonic() - transfer_started
+                transfer = report["restore_transfer"] = {}
+                with _cc_cache_measure(report, "lookup_download_seconds"):
+                    found = self.storage.load(selected["key"], local, deadline, timings=transfer)
                 if not found:
                     return None
                 meta = _cc_cache_read_metadata(local)
@@ -593,15 +642,14 @@ class EnvironmentCache:
                         or type(meta.get("cold_build_seconds")) not in (int, float)
                         or not math.isfinite(meta["cold_build_seconds"]) or meta["cold_build_seconds"] < 0):
                     raise EnvironmentCacheError("cache manifest identity or evidence mismatch")
-                restore_started = time.monotonic()
-                _cc_cache_extract_archive(local / "environment.ccenv.gz", prefix, meta["archive"], deadline)
+                with _cc_cache_measure(report, "extraction_seconds"):
+                    _cc_cache_extract_archive(local / "environment.ccenv.gz", prefix, meta["archive"],
+                                              deadline, timings=report)
                 restored = True
-                report["extraction_seconds"] = time.monotonic() - restore_started
-                validation_started = time.monotonic()
-                facts = validate(deadline)
-                if _cc_cache_json(facts) != _cc_cache_json(meta["facts"]):
-                    raise EnvironmentCacheError("restored package or toolchain evidence differs")
-                report["validation_seconds"] = time.monotonic() - validation_started
+                with _cc_cache_measure(report, "validation_seconds"):
+                    facts = validate(deadline)
+                    if _cc_cache_json(facts) != _cc_cache_json(meta["facts"]):
+                        raise EnvironmentCacheError("restored package or toolchain evidence differs")
                 report.update(state="hit", cold_build_seconds=meta["cold_build_seconds"],
                               archive_bytes=meta["archive"]["bytes"])
                 return facts
@@ -629,9 +677,20 @@ class EnvironmentCache:
         report["cold_build_seconds"] = build_seconds
         try:
             deadline = self._operation_deadline(False)
+            with _cc_cache_measure(report, "publish_preflight_seconds"):
+                admission = _cc_cache_prefix_preflight(selected["prefix"], deadline)
+            report["publish_admission"] = admission
+            if admission["state"] == "limit_exceeded":
+                report["publication_state"] = "skipped"
+                return
+            _cc_cache_remaining(deadline)
             with tempfile.TemporaryDirectory(prefix=".cache-upload-", dir=self.root) as temporary:
                 local = pathlib.Path(temporary)
-                record = _cc_cache_create_archive(selected["prefix"], local / "environment.ccenv.gz", deadline)
+                with _cc_cache_measure(report, "archive_total_seconds"):
+                    record = _cc_cache_create_archive(selected["prefix"], local / "environment.ccenv.gz",
+                                                      deadline, timings=report)
+                report.update(archive_bytes=record["bytes"], archive_entries=record["entries"],
+                              archive_expanded_bytes=record["expanded_bytes"])
                 meta = {"format": _CC_CACHE_FORMAT, "identity": selected["identity"], "key": selected["key"],
                         "prefix": str(selected["prefix"]), "archive": record, "facts": facts,
                         "cold_build_seconds": build_seconds}
@@ -639,10 +698,13 @@ class EnvironmentCache:
                 if len(body) > _CC_CACHE_METADATA_BYTES:
                     raise EnvironmentCacheError("cache manifest exceeds its bound")
                 (local / "manifest.json").write_bytes(body)
-                self.storage.save(selected["key"], local, deadline)
-                report.update(published=True, archive_bytes=record["bytes"])
+                transfer = report["publish_transfer"] = {}
+                with _cc_cache_measure(report, "publish_transfer_seconds"):
+                    self.storage.save(selected["key"], local, deadline, timings=transfer)
+                report.update(published=True, publication_state="published")
         except Exception as exc:
-            report["publish_error"] = str(exc) if type(exc) is EnvironmentCacheError else type(exc).__name__
+            report.update(publication_state="failed",
+                          publish_error=str(exc) if type(exc) is EnvironmentCacheError else type(exc).__name__)
         finally:
             report["publish_seconds"] = time.monotonic() - started
 

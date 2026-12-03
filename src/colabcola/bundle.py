@@ -210,7 +210,8 @@ def verify_bundle(bundle: Bundle) -> None:
 def _validate_environment_targets(spec, expanded):
     if not spec.environments:
         return
-    from .environments import REQUIREMENT_FILE_BYTES, requirement_file_packages, step_script_path
+    from .environments import (REQUIREMENT_FILE_BYTES, requirement_file_packages, step_script_path,
+                               local_build_paths_overlap)
     files = {entry.path: entry for entry in expanded}
     for target in ("_colabcola/launch.py", "_colabcola/environment_runtime.py", "_colabcola/commands.json"):
         if target not in files:
@@ -263,6 +264,21 @@ def _validate_environment_targets(spec, expanded):
                 target = package[2:]
                 if not any(path == target or path.startswith(target + "/") for path in files):
                     raise SpecError("environment local dependency is not packaged: " + target)
+        for source in definition["pip"].get("cached_builds", []):
+            target = source[2:]
+            if any(local_build_paths_overlap(source, package)
+                   for package in packages if package.startswith("./")):
+                raise SpecError("cached native build overlaps an ordinary pip dependency: " + target)
+            members = [entry for name, entry in files.items() if name.startswith(target + "/")]
+            if (not members or not any(name in files and files[name].role == "source"
+                                       for name in (target + "/setup.py", target + "/pyproject.toml"))
+                    or any(entry.role != "source" for entry in members)):
+                raise SpecError("cached native build must be a packaged source directory with setup.py or pyproject.toml: " + target)
+            if len(members) > 20_000 or sum(entry.source.stat().st_size for entry in members) > 512 * 1024**2:
+                raise SpecError("cached native build source exceeds its bounds: " + target)
+            if any(local_build_paths_overlap(target, entry.target)
+                   for entry in (*spec.private_inputs, *spec.remote_inputs)):
+                raise SpecError("cached native build directory overlaps an acquired input: " + target)
 
 
 def _expand_payload(spec: JobSpec) -> tuple[_ExpandedFile, ...]:

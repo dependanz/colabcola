@@ -1,0 +1,40 @@
+name = "native-wheel-cache-cpu-proof"
+project = "."
+include = ["probe.py", "trial.txt", "native/**"]
+inputs = []
+
+[environments.probe]
+python = "3.12"
+
+[environments.probe.conda]
+channels = ["conda-forge"]
+packages = ["gxx_linux-64=13.3.0", "setuptools=80.9.0", "wheel=0.45.1"]
+
+[environments.probe.pip]
+no_build_isolation = true
+cached_builds = ["./native"]
+
+[[steps]]
+name = "check-cpu-wheel"
+environment = "probe"
+command = ["python", "probe.py"]
+
+[compute]
+gpu = "NONE"
+high_mem = false
+
+[outputs]
+include = ["outputs/probe.json"]
+maximum_bytes = 65536
+checkpoints = []
+logs = []
+
+[limits]
+timeout_seconds = 60
+max_seconds = 900
+max_runtimes = 1
+seed = 2026
+
+[execution]
+runtime_version = "latest"
+provider_backend = "legacy"

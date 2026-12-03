@@ -152,6 +152,23 @@ def requirement_file_packages(text, where="requirements"):
     return result
 
 
+def cached_build_source(value, where):
+    value = _text(value, where)
+    if not value.startswith("./") or len(value) > 1024:
+        raise SpecError(where + " must name a packaged ./directory")
+    target = relative_path(value[2:], where)
+    if (any(ord(c) < 32 or ord(c) == 127 for c in target)
+            or any(part.endswith((" ", ".")) for part in target.split("/"))
+            or target.split("/")[0].casefold() in ("_colabcola", "outputs")):
+        raise SpecError(where + " is an invalid or reserved native build directory")
+    return value
+
+
+def local_build_paths_overlap(left, right):
+    left, right = left.casefold(), right.casefold()
+    return left == right or left.startswith(right + "/") or right.startswith(left + "/")
+
+
 def normalize_environments(value):
     if not isinstance(value, dict) or not 1 <= len(value) <= 16:
         raise SpecError("environments must contain 1 to 16 named environments")
@@ -181,7 +198,7 @@ def normalize_environments(value):
             if re.split(r"[ =<>!~]", package, maxsplit=1)[0].lower() == "python":
                 raise SpecError(where + ": declare the Python version in python, not conda.packages")
         pip = _object(item.get("pip", {}), where + ".pip",
-                      {"packages", "requirements", "wheels", "index_url", "extra_index_urls", "no_build_isolation"})
+                      {"packages", "requirements", "wheels", "index_url", "extra_index_urls", "no_build_isolation", "cached_builds"})
         pip_packages = [normalize_pip_package(p, where + ".pip.packages")
                         for p in _strings(pip.get("packages", []), where + ".pip.packages")]
         requirements = [relative_path(p, where + ".pip.requirements")
@@ -211,6 +228,19 @@ def normalize_environments(value):
             wheel_names.add(distribution)
         if wheels:
             normalized_pip["wheels"] = wheels
+        if "cached_builds" in pip:
+            selected = [cached_build_source(p, where + ".pip.cached_builds[]")
+                        for p in _strings(pip["cached_builds"], where + ".pip.cached_builds")]
+            if not 1 <= len(selected) <= 8:
+                raise SpecError(where + ".pip.cached_builds must contain 1 to 8 local build directories")
+            if no_build is not True or item.get("cache") is True:
+                raise SpecError(where + ".pip.cached_builds requires no_build_isolation = true and no whole-prefix cache")
+            for i, source in enumerate(selected):
+                if any(local_build_paths_overlap(source, other) for other in selected[:i]):
+                    raise SpecError(where + ".pip.cached_builds contains duplicate or overlapping directories")
+                if any(local_build_paths_overlap(source, other) for other in pip_packages if other.startswith("./")):
+                    raise SpecError(where + ".pip.cached_builds overlaps ordinary pip.packages")
+            normalized_pip["cached_builds"] = selected
         if "index_url" in pip:
             normalized_pip["index_url"] = _https(pip["index_url"], where + ".pip.index_url")
         normalized = {"python": version, "conda": {"channels": channels, "packages": packages},

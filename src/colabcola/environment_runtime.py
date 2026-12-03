@@ -481,7 +481,8 @@ def _colabcola_env_resolved_facts(descriptor, job_root, deadline, log_path, stag
 
 
 def _colabcola_prepare_environments(environments, manager_spec, job_root,
-                                    environment_root, result_root, deadline=None, *, wheel_records=None, cache_context=None):
+                                    environment_root, result_root, deadline=None, *, wheel_records=None,
+                                    cache_context=None, native_wheel_context=None):
     """Build every declared environment and persist resolved evidence as it progresses."""
     job_root = pathlib.Path(job_root).resolve()
     environment_root = pathlib.Path(environment_root).resolve()
@@ -611,6 +612,18 @@ def _colabcola_prepare_environments(environments, manager_spec, job_root,
                 record["embedded_wheels"] = stage("embedded-wheels", lambda: _colabcola_env_install_wheels(
                     descriptor, job_root, wheel_records, deadline, log_path))
                 descriptor["toolchain"] = _colabcola_env_toolchain(prefix)
+            if pip.get("cached_builds"):
+                if native_wheel_context is None or definition.get("cache") is True:
+                    raise RuntimeError("native wheel cache dispatch unavailable or conflicts with whole-prefix cache")
+                record["native_wheels"] = []
+                prior = []
+                for index, source in enumerate(pip["cached_builds"]):
+                    report = {"source": source}
+                    record["native_wheels"].append(report)
+                    wheel = stage("native-wheel-" + str(index + 1), lambda: native_wheel_context.provision(
+                        descriptor, source, index + 1, job_root, log_path, report, prior))
+                    prior.append(wheel)
+                    descriptor["toolchain"] = _colabcola_env_toolchain(prefix)
             resolved = _colabcola_env_resolved_facts(descriptor, job_root, deadline, log_path, stage, compiler_version)
             if selected.get("prefix") is not None:
                 build_seconds = time.monotonic() - build_started

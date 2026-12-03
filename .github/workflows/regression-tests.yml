@@ -41,7 +41,7 @@ jobs:
       - name: Create isolated Python environment
         run: python -m venv .ci-venv
       - name: Install Colab Cola and test dependencies
-        run: ${{ matrix.test_python }} -m pip install -e . pytest ipykernel
+        run: ${{ matrix.test_python }} -m pip install -e . pytest ipykernel jsonschema
       - name: Verify installed package environment
         run: ${{ matrix.test_python }} -m pip check
       - name: Use canonical temporary directory on Windows
