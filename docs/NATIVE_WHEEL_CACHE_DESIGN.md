@@ -1,7 +1,9 @@
 # Selective native-wheel cache design (#51)
 
-Status: M0, M1 and M2a accepted; M2b selective provisioning wired into recipes.
-M2b regression acceptance is pending.
+Status: M0, M1 and M2a accepted. M2b passed regression CI #161 on Ubuntu and
+Windows, including Ubuntu's real native build and reuse rehearsal. The CI
+merge commit and M2b feature head have the same source tree. The separate
+danziepc WSL transcript is outstanding.
 Baseline: dev 9b675d28ba2b58d4ba0da5de048272ea720c32b8, integrated acceptance
 PR #56. Keep the original G1, G2 and G4 evidence intact.
 
@@ -200,7 +202,7 @@ Local test rehearsal uses a real pip PEP 517 build and C compiler, the actual
 worker/storage/ZIP validation and extension import, but simulated conda
 inventory and fake Drive; it does not establish actual Colab CUDA reuse.
 
-## M3: prefix economics and measurement (planned)
+## M3: prefix economics and measurement
 
 Do not raise the 4 GiB compressed/12 GiB expanded/200,000-entry bounds or 300 s
 optional-operation cap just to make G2 pass. Measure archive creation, transfer
@@ -215,6 +217,39 @@ warm retrieval/install R, signed savings B-R and the smallest integer n with
 n(B-R)>P if B>R. Compare to a matched uncached control too; do not treat cold
 publication versus warm elapsed as evidence of savings. Record allocation time
 and private-data transfer separately, including repetitions/variance.
+
+### Prefix admission and phase telemetry
+
+For an opt-in whole-prefix cache, scan metadata for at most five seconds
+before opening an archive, under the existing publication deadline. A definite
+entry or expanded-size violation skips optional publication and preserves the
+ready environment. If the scan budget expires, continue under the same outer
+deadline and the original archive limits. A completed scan establishes only
+entry and expanded-size counts. Compression still enforces its own byte limit
+and the archive writer independently rechecks the prefix and file bounds.
+
+The environment result records the preflight decision and duration, the archive
+size, expanded size and entries when a complete archive exists, and the following
+timings:
+
+- `archive_total_seconds` includes compression, local archive writes and
+  flushing, and the archive digest. `archive_digest_seconds` is its digest
+  subphase.
+- `publish_transfer_seconds` includes local chunk preparation and all storage
+  work. `publish_transfer` reports Drive catalog, upload and verified
+  readback times and verified payload bytes. A deduplicated object contributes
+  readback and no new verified upload bytes.
+- `lookup_download_seconds` covers storage lookup and download.
+  `restore_transfer` reports catalog, commit read and verification, member
+  read and verification, and payload bytes after the complete download passes
+  verification. `extraction_seconds` includes local archive verification,
+  recorded separately as `archive_verify_seconds`. `validation_seconds`
+  measures the subsequent restored environment checks.
+
+Totals include their subphases. Payload bytes exclude HTTP overhead, and times
+from failed phases record time spent before failure. Treat the timing fields as
+observations for matched runs. They should inform any compressed-size or
+throughput prediction once representative measurements exist.
 
 Parallel chunk transfers, codecs and broader cross-job deduplication are
 investigations, not preselected optimizations. Do not trade verification or

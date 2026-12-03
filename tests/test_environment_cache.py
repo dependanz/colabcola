@@ -289,6 +289,29 @@ class CacheStorageTests(unittest.TestCase):
             self.assertFalse(self.drive.storage("other-parent").load(self.key, self.root / "wrong-parent", self.deadline))
             self.assertIn("Bearer rotated-fixture-token", self.drive.tokens)
 
+    def test_transfer_metrics_distinguish_upload_readback_and_reuse(self):
+        storage = self.drive.storage()
+        publication = {}
+        ref = storage.save(self.key, self.source, self.deadline, timings=publication)
+        member_bytes = len(self.body) + (self.source / "manifest.json").stat().st_size
+        payload_bytes = member_bytes + ref["bytes"]
+        self.assertEqual(publication["verified_upload_bytes"], payload_bytes)
+        self.assertEqual(publication["verified_readback_bytes"], payload_bytes)
+        for phase in ("catalog_seconds", "upload_seconds", "readback_seconds"):
+            self.assertGreaterEqual(publication[phase], 0)
+
+        repeated = {}
+        self.assertEqual(storage.save(self.key, self.source, self.deadline, timings=repeated), ref)
+        self.assertNotIn("upload_seconds", repeated)
+        self.assertNotIn("verified_upload_bytes", repeated)
+        self.assertEqual(repeated["verified_readback_bytes"], payload_bytes)
+
+        restoration = {}
+        self.assertTrue(storage.load(self.key, self.root / "restored", self.deadline, timings=restoration))
+        self.assertEqual(restoration["verified_download_member_bytes"], member_bytes)
+        for phase in ("catalog_seconds", "commit_read_verify_seconds", "member_read_verify_seconds"):
+            self.assertGreaterEqual(restoration[phase], 0)
+
     def test_failed_publication_and_readback_leave_no_commit(self):
         storage = self.drive.storage()
         self.drive.fail_upload = "environment-cache-v1-commit"
@@ -339,6 +362,43 @@ class CacheArchiveTests(unittest.TestCase):
         self.prefix = self.root / "prefix"; self.prefix.mkdir()
         self.archive = self.root / "archive.gz"
         self.deadline = time.time() + 30
+
+    def test_publish_skips_definite_prefix_limits_before_compression(self):
+        (self.prefix / "subdir").mkdir()
+        (self.prefix / "subdir" / "data").write_bytes(b"stable data")
+        (self.prefix / "link").symlink_to("subdir/data")
+        storage = mock.Mock()
+        context = cache.EnvironmentCache(storage, self.root, {}, "implementation", {}, self.deadline, 0)
+        for bound, maximum, reason in (("_CC_CACHE_FILES", 2, "entry_limit"),
+                                       ("_CC_CACHE_EXPANDED_BYTES", 5, "expanded_size_limit")):
+            with self.subTest(bound=bound), mock.patch.object(cache, bound, maximum), \
+                    mock.patch.object(cache, "_cc_cache_create_archive") as create:
+                selected = {"prefix": self.prefix, "report": {"state": "miss", "published": False}}
+                context.publish(selected, {}, 5.0)
+                report = selected["report"]
+                self.assertEqual(report["publish_admission"]["state"], "limit_exceeded")
+                self.assertEqual(report["publish_admission"]["reason"], reason)
+                self.assertEqual(report["publication_state"], "skipped")
+                self.assertFalse(report["published"])
+                self.assertEqual((self.prefix / "subdir" / "data").read_bytes(), b"stable data")
+                create.assert_not_called()
+                storage.save.assert_not_called()
+        self.assertFalse(list(self.root.glob(".cache-upload-*")))
+
+    def test_prefix_preflight_unknown_can_use_existing_archive_checks(self):
+        (self.prefix / "data").write_bytes(b"stable data")
+        storage = mock.Mock()
+        context = cache.EnvironmentCache(storage, self.root, {}, "implementation", {}, self.deadline, 0)
+        selected = {"prefix": self.prefix, "report": {}, "identity": {}, "key": "a" * 64}
+        with mock.patch.object(cache, "_CC_CACHE_PREFLIGHT_SECONDS", 0):
+            context.publish(selected, {}, 5.0)
+        report = selected["report"]
+        self.assertEqual(report["publish_admission"]["state"], "unknown")
+        self.assertEqual(report["publish_admission"]["reason"], "scan_deadline")
+        self.assertTrue(report["published"], report)
+        self.assertGreater(report["archive_bytes"], 0)
+        self.assertGreaterEqual(report["archive_total_seconds"], report["archive_digest_seconds"])
+        storage.save.assert_called_once()
 
     def test_permissions_links_and_roundtrip(self):
         (self.prefix / "bin").mkdir()
@@ -544,6 +604,9 @@ Path("outputs/result.json").write_text(json.dumps({"value": cc_wheel_probe.VALUE
         first, output, _ = self.execute(artifact, "cold")
         self.assertEqual(first["cache"]["state"], "miss", first["cache"])
         self.assertTrue(first["cache"]["published"], first["cache"])
+        self.assertEqual(first["cache"]["publish_admission"]["state"], "within_scan_limits")
+        self.assertGreaterEqual(first["cache"]["archive_total_seconds"], first["cache"]["archive_digest_seconds"])
+        self.assertGreater(first["cache"]["publish_transfer"]["verified_upload_bytes"], first["cache"]["archive_bytes"])
         self.assertEqual(output, {"value": 17})
         self.assertEqual(len(_FIXTURE_BUILDS), 1); self.assertEqual(len(_FIXTURE_INSTALLS), 1)
         second, warm, stdout = self.execute(artifact, "warm")
@@ -556,6 +619,9 @@ Path("outputs/result.json").write_text(json.dumps({"value": cc_wheel_probe.VALUE
         self.assertNotIn("embedded-wheels", [s["name"] for s in second["stages"]])
         self.assertIn("restored from cache", stdout)
         self.assertIsInstance(second["cache"]["estimated_seconds_saved"], float)
+        self.assertGreater(second["cache"]["restore_transfer"]["verified_download_member_bytes"],
+                           second["cache"]["archive_bytes"])
+        self.assertGreaterEqual(second["cache"]["extraction_seconds"], second["cache"]["archive_verify_seconds"])
         # Content changes, even with the same wheel filename/version, invalidate.
         write_wheel(self.wheel, value=29)
         changed = self.artifact("changed")

@@ -1,5 +1,6 @@
 """Bounded immutable Drive objects and hash-bound lifecycle snapshots."""
 from __future__ import annotations
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -135,6 +136,18 @@ def read_regular(root, name, maximum=64 * 1024 * 1024):
     return path.read_bytes()
 
 
+@contextmanager
+def _drive_measure(timings, name):
+    if timings is None:
+        yield
+        return
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        timings[name] = timings.get(name, 0.0) + (time.monotonic() - started)
+
+
 class DriveStore:
     """Only objects beneath an explicitly selected parent and this random run ID."""
     def __init__(self, parent, run_id, token, *, request=None, deadline=None, kind_prefix=""):
@@ -226,7 +239,7 @@ class DriveStore:
             if not page:
                 return records
 
-    def put(self, kind, name, body):
+    def put(self, kind, name, body, *, timings=None):
         sha = digest(body)
         # Refresh the remote catalog once per store/kind, then index content locally.
         # An uncertain upload can still create a duplicate; every chosen ID is verified.
@@ -234,16 +247,20 @@ class DriveStore:
             self._content_index = {}
         if kind not in self._content_index:
             index = {}
-            for record in self.list(kind):
-                index.setdefault(record.get("appProperties", {}).get("cc_sha"), []).append(record)
+            with _drive_measure(timings, "catalog_seconds"):
+                for record in self.list(kind):
+                    index.setdefault(record.get("appProperties", {}).get("cc_sha"), []).append(record)
             self._content_index[kind] = index
         matches = self._content_index[kind].get(sha, [])
         if matches:
             # Retried uploads may create duplicates after an uncertain response; bind any
             # exact verified object, never trust a filename or silently delete duplicates.
             record = sorted(matches, key=lambda f: f["id"])[0]
-            if self.get({"id": record["id"], "sha256": sha, "bytes": len(body)}) != body:
-                raise LifecycleError("existing Drive object differs")
+            with _drive_measure(timings, "readback_seconds"):
+                if self.get({"id": record["id"], "sha256": sha, "bytes": len(body)}) != body:
+                    raise LifecycleError("existing Drive object differs")
+            if timings is not None:
+                timings["verified_readback_bytes"] = timings.get("verified_readback_bytes", 0) + len(body)
             return {"id": record["id"], "sha256": sha, "bytes": len(body)}
         boundary = "colabcola" + uuid.uuid4().hex
         metadata = {"name": name, "parents": [self.parent],
@@ -252,11 +269,16 @@ class DriveStore:
                    + encoded(metadata)
                    + f"\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n".encode()
                    + body + f"\r\n--{boundary}--\r\n".encode())
-        record = json.loads(self.api("POST", "upload/drive/v3/files?uploadType=multipart&fields=id",
-                                     payload, {"Content-Type": "multipart/related; boundary=" + boundary}))
+        with _drive_measure(timings, "upload_seconds"):
+            record = json.loads(self.api("POST", "upload/drive/v3/files?uploadType=multipart&fields=id",
+                                         payload, {"Content-Type": "multipart/related; boundary=" + boundary}))
         ref = {"id": record["id"], "sha256": sha, "bytes": len(body)}
-        if self.get(ref) != body:
-            raise LifecycleError("Drive readback mismatch")
+        with _drive_measure(timings, "readback_seconds"):
+            if self.get(ref) != body:
+                raise LifecycleError("Drive readback mismatch")
+        if timings is not None:
+            timings["verified_upload_bytes"] = timings.get("verified_upload_bytes", 0) + len(body)
+            timings["verified_readback_bytes"] = timings.get("verified_readback_bytes", 0) + len(body)
         self._content_index[kind].setdefault(sha, []).append({"id": ref["id"]})
         if self.kind_prefix == PRIVATE_ASSET_KIND_PREFIX and kind == "member":
             self.private_asset_uploaded_bytes = getattr(self, "private_asset_uploaded_bytes", 0) + len(body)
@@ -645,23 +667,26 @@ class EnvironmentCacheStorage:
             raise LifecycleError("environment cache object integrity mismatch")
         return body
 
-    def load(self, key, destination, deadline):
+    def load(self, key, destination, deadline, *, timings=None):
         """Read the newest exact-key commit, rejecting out-of-scope member IDs."""
         import shutil
         import tempfile
         store = self._store(key, deadline)
-        commits = self._catalog(store, "commit", 4 * 1024**2)
+        with _drive_measure(timings, "catalog_seconds"):
+            commits = self._catalog(store, "commit", 4 * 1024**2)
         if not commits:
             return False
         ref, _ = max(commits.values(), key=lambda row: (row[1], row[0]["id"]))
-        commit = json.loads(self._read(store, ref))
+        with _drive_measure(timings, "commit_read_verify_seconds"):
+            commit = json.loads(self._read(store, ref))
         if (not isinstance(commit, dict) or set(commit) != {"schema", "run_id", "cache_key", "kind", "members"}
                 or commit["schema"] != 1 or commit["run_id"] != store.run_id
                 or commit["cache_key"] != key or commit["kind"] != "environment-cache-v1"
                 or not isinstance(commit["members"], dict) or set(commit["members"]) != set(_ENV_CACHE_NAMES)):
             raise LifecycleError("environment cache commit identity mismatch")
         members = commit["members"]
-        catalog = self._catalog(store, "member", CHUNK_BYTES)
+        with _drive_measure(timings, "catalog_seconds"):
+            catalog = self._catalog(store, "member", CHUNK_BYTES)
         total = 0
         for name, member in members.items():
             maximum = _ENV_CACHE_NAMES[name]
@@ -696,7 +721,8 @@ class EnvironmentCacheStorage:
                 with (temporary / name).open("xb") as stream:
                     for chunk in member["chunks"]:
                         _cache_transfer_remaining(deadline)
-                        body = self._read(store, chunk)
+                        with _drive_measure(timings, "member_read_verify_seconds"):
+                            body = self._read(store, chunk)
                         stream.write(body)
                         check.update(body)
                 if check.hexdigest() != member["sha256"]:
@@ -715,9 +741,11 @@ class EnvironmentCacheStorage:
         finally:
             if temporary.exists():
                 shutil.rmtree(temporary)
+        if timings is not None:
+            timings["verified_download_member_bytes"] = total
         return True
 
-    def save(self, key, source, deadline):
+    def save(self, key, source, deadline, *, timings=None):
         """Publish immutable verified members, and publish the commit last."""
         store = self._store(key, deadline)
         source = Path(source)
@@ -746,7 +774,8 @@ class EnvironmentCacheStorage:
                         raise LifecycleError("environment cache file grew during publication")
                     check.update(body)
                     sha = digest(body)
-                    ref = _cache_ref(store.put("member", "environment-cache-chunk-" + sha, body), CHUNK_BYTES)
+                    ref = _cache_ref(store.put("member", "environment-cache-chunk-" + sha, body,
+                                               timings=timings), CHUNK_BYTES)
                     # DriveStore.put itself reads the remote object back before returning.
                     if ref["bytes"] != len(body) or ref["sha256"] != sha:
                         raise LifecycleError("environment cache chunk publication mismatch")
@@ -763,7 +792,8 @@ class EnvironmentCacheStorage:
         _cache_transfer_remaining(deadline)
         if len(body) > 4 * 1024**2:
             raise LifecycleError("environment cache commit exceeds its bound")
-        ref = _cache_ref(store.put("commit", "environment-cache-" + key + ".json", body), 4 * 1024**2)
+        ref = _cache_ref(store.put("commit", "environment-cache-" + key + ".json", body,
+                                   timings=timings), 4 * 1024**2)
         if ref["bytes"] != len(body) or ref["sha256"] != digest(body):
             raise LifecycleError("environment cache commit publication mismatch")
         return ref
