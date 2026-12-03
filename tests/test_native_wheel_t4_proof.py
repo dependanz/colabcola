@@ -52,6 +52,23 @@ class T4ProofTests(unittest.TestCase):
                 for journal, _, _ in (control, cold, warm):
                     self.assertEqual(json.loads((journal / "state.json").read_text())["attempts"], [])
 
+    def test_conda_inventory_accepts_wrapped_micromamba_records_and_compares_only_conda_hashes(self):
+        conda = {"name": "numpy", "version": "2.1.3", "build_string": "py312_0",
+                 "channel": "conda-forge", "sha256": "a" * 64}
+        pip = {"name": "torch", "version": "2.7.1+cu128", "build_string": "pypi_0",
+               "channel": "pypi", "sha256": ""}
+        expected = [("numpy", "2.1.3", "py312_0", "a" * 64)]
+        self.assertEqual(t4_proof.conda_inventory({"packages": [pip, conda]}), expected)
+        self.assertEqual(t4_proof.conda_inventory([conda]), expected)
+        with self.assertRaisesRegex(ValueError, "hashes are incomplete"):
+            t4_proof.conda_inventory({"packages": [dict(conda, sha256=""), pip]})
+        with self.assertRaisesRegex(ValueError, "hashes are incomplete"):
+            t4_proof.conda_inventory({"packages": [conda, dict(pip, channel="conda-forge")]})
+        with self.assertRaisesRegex(ValueError, "empty or ambiguous"):
+            t4_proof.conda_inventory({"packages": [pip]})
+        with self.assertRaisesRegex(ValueError, "unexpected shape"):
+            t4_proof.conda_inventory({"packages": "invalid"})
+
     def test_matching_rejects_another_image_or_raster(self):
         proof = {"case": "control", "run_id": "a", "allocation_id": "a", "endpoint": "a",
                  "baseline_facts": {"release": "image-a"}, "probe": {"numerics": {"pixels": 128}}}

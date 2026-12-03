@@ -115,6 +115,25 @@ def compare_prepared(current, reference, exact):
         require(plan["files"] == other["files"], "frozen runtime code differs from the cold run")
 
 
+def conda_inventory(value):
+    # micromamba 2.10 wraps its JSON list and includes packages found by pip.
+    rows = value.get("packages") if isinstance(value, dict) else value
+    require(isinstance(rows, list) and all(isinstance(row, dict) for row in rows),
+            "resolved Conda inventory has an unexpected shape")
+    records = []
+    for row in rows:
+        if row.get("channel") == "pypi" and row.get("build_string") == "pypi_0":
+            continue  # Python distribution names and versions are compared separately.
+        record = tuple(row.get(key) for key in ("name", "version", "build_string", "sha256"))
+        require(all(isinstance(part, str) and part for part in record)
+                and re.fullmatch("[0-9a-f]{64}", record[-1]),
+                "resolved Conda package hashes are incomplete")
+        records.append(record)
+    require(bool(records) and len({row[0] for row in records}) == len(records),
+            "resolved Conda inventory is empty or ambiguous")
+    return sorted(records)
+
+
 def verify_one(suite, case):
     workspace = suite / case
     journal, plan, _ = prepared_plan(workspace, case)
@@ -137,10 +156,7 @@ def verify_one(suite, case):
     facts = environment["facts"]
     stages = {row["name"]: row for row in environment["stages"]}
     packages = sorted((item["name"], item["version"]) for item in facts["packages"])
-    conda = sorted((item["name"], item["version"], item["build_string"], item["sha256"])
-                   for item in facts["conda_packages"])
-    require(bool(conda) and all(re.fullmatch("[0-9a-f]{64}", row[-1] or "") for row in conda),
-            "resolved Conda package hashes are incomplete")
+    conda = conda_inventory(facts["conda_packages"])
     native = None
     if case == "control":
         build = stages.get("pip-requirements-1", {})
