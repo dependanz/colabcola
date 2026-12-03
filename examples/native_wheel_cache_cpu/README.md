@@ -5,8 +5,15 @@ The case runner uses the controller's read-only preflight and exact-plan
 approval. Each case allows one standard CPU allocation, a total managed
 budget of 900 seconds and a workload timeout of 60 seconds.
 
-From the repository root with the candidate on `PYTHONPATH` or installed in
-the chosen Python, use the configured Colab Cola profile:
+Build and install the candidate's Colab Cola wheel in the controller
+environment. The online preflight verifies the installed wheel RECORD. An
+editable install or source-only `PYTHONPATH` is suitable for offline preparation
+and cannot satisfy that check. The configured profile's token helper must be
+bound to the same Python executable. Run `python -m colabcola login --profile default`
+from the new controller if the helper path needs rebinding. This updates the
+profile's helper to point to that Python.
+
+From the repository root with the verified wheel installed, run:
 
 ```bash
 suite="$HOME/colabcola-m5-cpu-$(date +%Y%m%d-%H%M%S)"
