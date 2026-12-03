@@ -443,7 +443,7 @@ Path("outputs/result.json").write_text(json.dumps({
         def corrupt_installed_library(argv, **kwargs):
             result = run(argv, **kwargs)
             if "pip" in argv and "install" in argv and argv[-1].endswith(".whl"):
-                prefix = Path(kwargs["env"]["CONDA_PREFIX"])
+                prefix = Path(argv[argv.index("--prefix") + 1])
                 installed, = prefix.rglob("_cc_selective_probe*.so")
                 body = installed.read_bytes()
                 installed.write_bytes(body[:-1] + bytes([body[-1] ^ 1]))
