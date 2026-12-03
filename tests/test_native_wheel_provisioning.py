@@ -165,11 +165,21 @@ def native_fixture_run(argv, **kwargs):
         prefix = Path(argv[argv.index("--prefix") + 1])
         conda_meta = prefix / "conda-meta"
         conda_meta.mkdir()
-        # The interpreter and pip distribution metadata will actually be
-        # probed. Only the conda package inventory is synthetic.
+        # Exercise both legacy metadata layouts in the real target interpreter.
+        site = prefix / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+        legacy_directory = site / "cc_legacy_directory-1.0.egg-info"
+        legacy_directory.mkdir()
+        directory_metadata = legacy_directory / "PKG-INFO"
+        directory_metadata.write_text("Metadata-Version: 2.1\nName: cc-legacy-directory\nVersion: 1.0\n",
+                                      encoding="utf-8")
+        file_metadata = site / "cc_legacy_file-1.0.egg-info"
+        file_metadata.write_text("Metadata-Version: 2.1\nName: cc-legacy-file\nVersion: 1.0\n",
+                                 encoding="utf-8")
         (conda_meta / "fixture-python.json").write_text(json.dumps(
             {"name": "python", "version": platform.python_version(), "build": "fixture_0",
-             "sha256": "a" * 64, "files": []}), encoding="utf-8")
+             "sha256": "a" * 64,
+             "files": [path.relative_to(prefix).as_posix() for path in (directory_metadata, file_metadata)]}),
+            encoding="utf-8")
         return output
     if "pip" in argv and "wheel" in argv:
         assert "--no-index" in argv and "--no-deps" in argv and "--no-build-isolation" in argv

@@ -162,6 +162,18 @@ class NativeBuildIdentityTests(unittest.TestCase):
                 parent[path[-1]] = change
                 self.assertNotEqual(self.key(candidate), baseline)
 
+    def test_legacy_metadata_requires_conda_ownership_and_is_hash_bound(self):
+        candidate = identity_fixture()
+        distribution = candidate["probe"]["distributions"][0]
+        distribution["metadata"] = {"PKG-INFO": "3"*64}
+        baseline = self.key(candidate)
+        distribution["metadata"]["PKG-INFO"] = "4"*64
+        self.assertNotEqual(self.key(candidate), baseline)
+        distribution.pop("conda_owner_sha256")
+        distribution["metadata"]["RECORD"] = "5"*64
+        with self.assertRaisesRegex(nw.NativeWheelAdmissionError, "verified conda ownership"):
+            self.key(candidate)
+
     def test_missing_or_conflicting_compatibility_is_not_a_cache_key(self):
         changes = [
             (("manifest", "job_id"), None),

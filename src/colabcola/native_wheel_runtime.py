@@ -289,7 +289,7 @@ def _cc_native_build_identity(name, source, manifest, runtime, cpu_models,
                        and all(isinstance(row, dict) and isinstance(row.get("name"), str)
                                and isinstance(row.get("version"), str)
                                and isinstance(row.get("metadata"), dict)
-                               and _cc_native_digest(row["metadata"].get("METADATA"))
+                               and len({"METADATA", "PKG-INFO"} & row["metadata"].keys()) == 1
                                and all(_cc_native_digest(value) for value in row["metadata"].values())
                                for row in distributions),
                        "native wheel build dependency identity unavailable")
@@ -302,13 +302,13 @@ def _cc_native_build_identity(name, source, manifest, runtime, cpu_models,
                                and isinstance(row.get("build_string"), str)
                                and _cc_native_digest(row.get("sha256")) for row in conda_packages),
                        "native wheel conda package identity unavailable")
-    # Missing RECORD may be legitimate for conda-owned Python distributions.
-    # Only accept it if the target probe linked the metadata directory to a
-    # conda package with an exact inventory hash.
+    # Legacy metadata and distributions without RECORD must be tied to an
+    # exact Conda package through the metadata file's recorded ownership.
     conda_hashes = {row["sha256"] for row in conda_packages}
     for row in distributions:
-        _cc_native_require("RECORD" in row["metadata"] or row.get("conda_owner_sha256") in conda_hashes,
-                           "native wheel dependency has neither RECORD nor verified conda ownership")
+        _cc_native_require(row.get("conda_owner_sha256") in conda_hashes
+                           or {"METADATA", "RECORD"} <= row["metadata"].keys(),
+                           "native wheel dependency lacks wheel RECORD or verified conda ownership")
     compilers = probe.get("compilers")
     _cc_native_require(isinstance(compilers, dict) and "cxx" in compilers
                        and all(isinstance(row, dict) and _cc_native_digest(row.get("sha256"))
@@ -397,11 +397,10 @@ def conda_owners():
         if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
             continue
         for item in record.get("files", []):
-            if isinstance(item, str) and item.endswith(".dist-info/METADATA"):
-                key = item[:-len("/METADATA")]
-                if key in owners and owners[key] != sha:
+            if isinstance(item, str) and item.endswith((".dist-info/METADATA", ".egg-info/PKG-INFO", ".egg-info")):
+                if item in owners and owners[item] != sha:
                     raise RuntimeError("ambiguous conda distribution ownership")
-                owners[key] = sha
+                owners[item] = sha
     return owners, sorted(inventory, key=lambda row: json.dumps(row, sort_keys=True))
 owners, conda_packages = conda_owners()
 distributions = []
@@ -412,16 +411,21 @@ for dist in metadata.distributions():
         raise RuntimeError("duplicate or excessive installed distribution")
     seen.add(name)
     location = within(dist._path)
-    hashes = {}
-    for label in ("METADATA", "WHEEL", "RECORD", "direct_url.json", "INSTALLER"):
+    primary_label = "METADATA"
+    primary_path = location / primary_label
+    if not (primary_path.exists() or primary_path.is_symlink()):
+        if not location.name.endswith(".egg-info"):
+            raise RuntimeError("unsupported installed distribution metadata for " + repr(name[:160]))
+        primary_label = "PKG-INFO"
+        primary_path = location / primary_label if location.is_dir() else location
+    owner = owners.get(primary_path.relative_to(prefix).as_posix())
+    hashes = {primary_label: filehash(primary_path, 32*1024**2)}
+    for label in ("WHEEL", "RECORD", "direct_url.json", "INSTALLER"):
         path = location / label
         if path.exists() or path.is_symlink():
             hashes[label] = filehash(path, 32*1024**2)
-    if "METADATA" not in hashes:
-        raise RuntimeError("unsupported installed distribution metadata")
-    owner = owners.get(location.relative_to(prefix).as_posix())
-    if "RECORD" not in hashes and owner is None:
-        raise RuntimeError("unidentified installed distribution")
+    if owner is None and (primary_label == "PKG-INFO" or "RECORD" not in hashes):
+        raise RuntimeError("unidentified installed distribution " + repr(name[:160]))
     row = {"name": name, "version": dist.version, "metadata": hashes}
     if owner is not None:
         row["conda_owner_sha256"] = owner

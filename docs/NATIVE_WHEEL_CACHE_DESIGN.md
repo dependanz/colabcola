@@ -140,8 +140,9 @@ before any install. Do not accept an unused recipe option.
 - A target-interpreter -I probe fingerprints the interpreter, SOABI/extension
   suffix, compiler files, resolved distribution metadata (METADATA and
   available WHEEL/RECORD/direct_url/INSTALLER) and PyTorch C++/CUDA ABI/config.
-  The conda inventory must carry exact package hashes; absent RECORD requires
-  identified conda ownership of the distribution metadata. A missing or
+  The conda inventory must carry exact package hashes. An absent RECORD or
+  legacy `.egg-info` metadata requires exact conda ownership of the metadata file.
+  Both single-file `.egg-info` and directory `PKG-INFO` are hashed. A missing or
   unsupported observation prevents cache reuse. Metadata and package hashes
   do not rehash all installed framework binaries or establish hermeticity.
 - Require exact CUDA toolkit/torch CUDA match and explicit declared
