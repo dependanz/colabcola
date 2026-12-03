@@ -218,6 +218,33 @@ n(B-R)>P if B>R. Compare to a matched uncached control too; do not treat cold
 publication versus warm elapsed as evidence of savings. Record allocation time
 and private-data transfer separately, including repetitions/variance.
 
+### Compare measured runs
+
+Use the same elapsed-time boundary for a matched uncached control, a cold run
+that successfully publishes, and a verified compatible warm hit. For example,
+use the named environment's elapsed time for all three and report allocation
+time separately. Keep the dependency and workload inputs fixed, verify the
+cold/warm artifact identity, and report repeated measurements and variation.
+A failed publication or fallback run can quantify overhead and belongs in the
+failure evidence, but cannot establish warm reuse savings.
+
+Run the offline calculator with the observed durations:
+
+```bash
+python benchmarks/cache_economics.py --uncached-seconds 40 --cold-seconds 50 \
+    --warm-seconds 35 --warm-reuses 3
+```
+
+The numbers above are illustrative. The script reports cold overhead as the
+observed cold minus uncached time, so differences between allocations can
+affect that number. Its break-even count is the first reuse count with
+strictly positive net savings. It reports a null break-even count when the
+warm phase shows zero or negative savings relative to the uncached control.
+For a compatible native-wheel pair, a phase-level comparison can instead
+measure the explicitly selected package over the same build, install and
+validation boundary in each run. Record the full environment comparison
+alongside it.
+
 ### Prefix admission and phase telemetry
 
 For an opt-in whole-prefix cache, scan metadata for at most five seconds
