@@ -20,10 +20,12 @@ from .failed_output_diagnostics import (
     snapshot_identity_valid, snapshot_matches_reference, terminal_completed_receipt,
 )
 from .lifecycle_io import (DriveStore, LifecycleError, DriveAccessUnavailable, RuntimeStatusUnavailable,
-                           AllocationRejected, atomic, digest, encoded,
+                           AllocationRejected, AllocationUnavailable, atomic, digest, encoded,
                            publish, read_regular, recover, relative, snapshots, publish_files, verified_inputs, INPUT_BYTES, ARTIFACT_BYTES, RESULT_METADATA_BYTES,
                            WORKLOAD_EXECUTION_MEMBER, workload_execution_record)
 
+ALLOCATION_WAIT_SECONDS = 600
+ALLOCATION_RETRY_SECONDS = 30
 MAX_SECONDS = 86400
 FINAL_RECONCILIATION_GRACE_SECONDS = 30.0
 RUNTIME_STATUS_GRACE_SECONDS = 120.0
@@ -988,7 +990,23 @@ class Supervisor:
             self._release_failed_worker(attempt)
             return
         if phase == "allocating":
-            endpoint = self.provider.allocate(attempt["allocation_id"], self.plan["gpu"])
+            now = self.clock()
+            if now >= attempt["created_at"] + ALLOCATION_WAIT_SECONDS:
+                self.finish("failed", "allocation_timeout")
+                return
+            if now < attempt.get("allocation_retry_at", 0):
+                return
+            try:
+                endpoint = self.provider.allocate(attempt["allocation_id"], self.plan["gpu"])
+            except AllocationUnavailable as exc:
+                now = self.clock()
+                attempt["allocation_error"] = str(exc)
+                attempt["allocation_retry_at"] = now + ALLOCATION_RETRY_SECONDS
+                remaining = max(0, min(attempt["created_at"] + ALLOCATION_WAIT_SECONDS,
+                                       self.state["deadline"]) - now)
+                self.save("allocation_waiting", event_details={"detail": str(exc),
+                          "remaining_seconds": int(remaining)})
+                return
             if endpoint in [a.get("endpoint") for a in self.state["attempts"][:-1]]:
                 self.finish("failed", "provider_reused_previous_runtime")
                 return
