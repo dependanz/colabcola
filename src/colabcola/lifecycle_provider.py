@@ -2,13 +2,14 @@
 from __future__ import annotations
 import base64
 from datetime import datetime, timezone
+from http import HTTPStatus
 import importlib.resources
 import json
 import os
 from pathlib import Path
 import uuid
 
-from .lifecycle_io import LifecycleError, RuntimeStatusUnavailable, atomic, digest, verified_inputs
+from .lifecycle_io import AllocationRejected, AllocationUnavailable, LifecycleError, RuntimeStatusUnavailable, atomic, digest, verified_inputs
 from ._version import __version__
 
 SCOPES = ["openid", "https://www.googleapis.com/auth/userinfo.email",
@@ -177,13 +178,34 @@ class GoogleProvider:
         return next((item for item in self.assignments() if item.endpoint == endpoint), None)
 
     def allocate(self, allocation_id, gpu):
-        from ._vendor.colab_cli.client import Accelerator, Variant, resolve_assign_shape
-        # Persist allocation_id BEFORE calling. Retrying uses the same notebook UUID;
-        # upstream reconciles an uncertain POST with a GET before repeating allocation.
-        assignment = self.client.assign(uuid.UUID(allocation_id),
-                                        variant=Variant.GPU if gpu != "NONE" else Variant.DEFAULT,
-                                        accelerator=Accelerator(gpu),
-                                         shape=resolve_assign_shape(Accelerator(gpu), high_mem=self.high_mem))
+        from ._vendor.colab_cli.client import Accelerator, Assignment, ColabRequestError, Variant, resolve_assign_shape
+        key = uuid.UUID(allocation_id)
+        variant = Variant.GPU if gpu != "NONE" else Variant.DEFAULT
+        accelerator = Accelerator(gpu)
+        shape = resolve_assign_shape(accelerator, high_mem=self.high_mem)
+        # The supervisor owns retries. Reconcile the durable notebook ID before every POST.
+        try:
+            assignment = self.client._get_assignment(key, variant, accelerator, shape)
+            if not isinstance(assignment, Assignment):
+                assignment = self.client._post_assignment(key, assignment.token, variant, accelerator, shape)
+        except ColabRequestError as exc:
+            status = exc.response.status_code
+            method = getattr(exc.request, "method", None)
+            operation = method if method in ("GET", "POST") else "request"
+            phrase = HTTPStatus(status).phrase if status in HTTPStatus._value2member_map_ else "unknown status"
+            detail = f"Colab allocation {operation} HTTP {status} {phrase}"
+            body = exc.response_body
+            if isinstance(body, str) and len(body) < 65536:
+                try:
+                    payload = json.loads(body.removeprefix(")]}'").lstrip())
+                except (ValueError, RecursionError):
+                    payload = None
+                outcome = payload.get("outcome") if isinstance(payload, dict) else None
+                if type(outcome) is int and 0 <= outcome <= 65535:
+                    detail += f" (outcome={outcome})"
+            if status in (400, 401, 403, 412):
+                raise AllocationRejected(detail) from None
+            raise AllocationUnavailable(detail) from None
         return assignment.endpoint
 
     def reconcile(self, allocation_id, gpu):

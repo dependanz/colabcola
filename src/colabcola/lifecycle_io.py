@@ -89,6 +89,10 @@ def workload_execution_record(value, identity, attempt):
             "attempt": attempt, "phase": value["phase"], "at": at, "execution": public}
 
 
+class AllocationUnavailable(LifecycleError):
+    """Retryable allocation failure with a credential-safe diagnostic."""
+
+
 class AllocationRejected(LifecycleError):
     """Definitive provider refusal: stop rather than allocate repeatedly."""
     pass

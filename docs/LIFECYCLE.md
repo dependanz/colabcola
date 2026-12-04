@@ -927,3 +927,7 @@ Legacy plans without `kernel-v1` remain status-driven and do not depend
 on execution receipts. This rule is covered by offline provider and
 supervisor tests; it does not claim that the original provider's unknown
 termination cause has been established.
+
+### Waiting for an allocation
+
+Each allocation attempt has a 10-minute retry window starting after staging. Restarting the supervisor preserves this deadline. The overall job budget still applies. A legacy Colab assignment HTTP error reports the method, status and numeric outcome when present. Transient HTTP failures retry after 30 seconds using the same notebook ID. When the window expires the supervisor stops requesting compute, records `allocation_timeout`, and reconciles any owned runtime. An in-flight provider request and cleanup can extend the time until the command returns.

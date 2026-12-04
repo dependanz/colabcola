@@ -158,6 +158,8 @@ class Progress:
                         for sink in ("reader", "display"):
                             if detail.get(sink) == "failed":
                                 self.say(f"Workload {channel} {sink} failed: {detail.get(sink + '_error', 'unknown')}")
+                elif name == "allocation_waiting":
+                    self.say(f"{event['detail']}. Allocation retry window: {event['remaining_seconds']} s remaining")
                 elif name == "runtime_status_unavailable_observed":
                     self.say(f"Warning: Owned runtime status unavailable ({event['signal']}); "
                              f"monitoring grace {event['grace_seconds']:g} s for owned-status-path failures")
@@ -346,6 +348,11 @@ def _report_result(state, plan, directory, progress, *, existing=False):
                       "final_artifacts_status": final_status, "completed_outputs_status": completed_status,
                       "final_terminal_state": terminal_state, "viewing_existing_run": existing,
                       "run_success": success, "reason": state.get("reason"), "hardware": state.get("hardware")}
+    attempt = (state.get("attempts") or [{}])[-1]
+    if attempt.get("allocation_error"):
+        summary["last_allocation_error"] = attempt["allocation_error"]
+    if state.get("reason") == "allocation_timeout":
+        progress.say("Allocation timed out before workload startup on this attempt")
     if not success:
         output_recovery = failed_output_recovery(
             state, plan, result, completed_verified=completed_status == "verified")
