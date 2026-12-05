@@ -330,6 +330,12 @@ def _colabcola_environment_command(descriptor, argv, job_root, declared=None, *,
     prefix = pathlib.Path(descriptor["prefix"]).resolve()
     python = prefix / "bin/python"
     first = argv[0]
+    def expand(value):
+        if not descriptor["definition"].get("expand_runtime_paths"):
+            return value
+        paths = {"job_root": str(pathlib.Path(job_root).resolve()), "env_prefix": str(prefix)}
+        return re.sub(r"\{(job_root|env_prefix)\}", lambda match: paths[match[1]], value)
+
     if first == "bash":
         if len(argv) < 2:
             raise RuntimeError("unsupported Bash command: expected bash SCRIPT.sh [args...]")
@@ -353,7 +359,7 @@ def _colabcola_environment_command(descriptor, argv, job_root, declared=None, *,
             pathlib.Path(executable).resolve().relative_to(prefix)
         except ValueError as exc:
             raise RuntimeError("console command escaped the selected environment") from exc
-        invocation = [executable, *argv[1:]]
+        invocation = [executable, *(expand(arg) for arg in argv[1:])]
     if invocation[0] == str(python):
         try:
             python.resolve().relative_to(prefix)
@@ -361,7 +367,8 @@ def _colabcola_environment_command(descriptor, argv, job_root, declared=None, *,
             raise RuntimeError("Python executable escaped the selected environment") from exc
     env = _colabcola_env_clean_environment(prefix, descriptor["root_prefix"])
     env.update(_colabcola_env_declared(declared, job_root))
-    env.update(_colabcola_env_declared(descriptor["definition"].get("env"), job_root))
+    named_env = descriptor["definition"].get("env") or {}
+    env.update(_colabcola_env_declared({name: expand(value) for name, value in named_env.items()}, job_root))
     toolchain = descriptor.get("toolchain") or _colabcola_env_toolchain(prefix)
     # Prevent PyTorch's toolkit discovery from silently choosing a host toolkit.
     env.update(CUDA_HOME=toolchain["cuda_home"], CUDA_PATH=toolchain["cuda_home"])

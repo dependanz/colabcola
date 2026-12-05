@@ -178,7 +178,8 @@ def normalize_environments(value):
     for name in sorted(value):
         _slug(name, "environment name")
         where = "environments." + name
-        item = _object(value[name], where, {"python", "conda", "pip", "cuda", "env", "cache", "cache_cpu"}, {"python"})
+        item = _object(value[name], where, {"python", "conda", "pip", "cuda", "env", "cache", "cache_cpu",
+                                            "expand_runtime_paths"}, {"python"})
         version = _text(item["python"], where + ".python")
         if not re.fullmatch(r"3\.(?:[89]|[1-9][0-9])(?:\.[0-9]+)?", version):
             raise SpecError(where + ".python must be a Python 3.8+ minor or patch version")
@@ -245,6 +246,10 @@ def normalize_environments(value):
             normalized_pip["index_url"] = _https(pip["index_url"], where + ".pip.index_url")
         normalized = {"python": version, "conda": {"channels": channels, "packages": packages},
                       "pip": normalized_pip, "env": normalize_environment_variables(item.get("env", {}), where + ".env")}
+        if "expand_runtime_paths" in item:
+            if type(item["expand_runtime_paths"]) is not bool:
+                raise SpecError(where + ".expand_runtime_paths must be boolean")
+            normalized["expand_runtime_paths"] = item["expand_runtime_paths"]
         if "cache" in item:
             if type(item["cache"]) is not bool:
                 raise SpecError(where + ".cache must be boolean")

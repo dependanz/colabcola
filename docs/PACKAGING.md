@@ -359,6 +359,12 @@ bytes/SHA-256 before running the command. The input file limit includes both bun
 and remote members. The portable job holds the declarations directly; its original
 requirements/remote manifest files are not needed after packaging.
 
+For an existing wrapper that needs absolute paths, set `expand_runtime_paths = true`
+in its named environment. In that environment's declared variables and installed
+console command arguments, `{job_root}` expands to the unpacked project directory
+and `{env_prefix}` to the selected environment directory. Arguments retain their
+boundaries, including spaces. Without this setting, braces remain literal.
+
 ## Protect completed outputs during execution
 
 Optional `.colaml` completion groups let ordinary programs retain their own output
