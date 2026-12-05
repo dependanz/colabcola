@@ -65,6 +65,16 @@ class EnvironmentSpecTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaisesRegex(SpecError, "generated"):
                 JobSpec.from_mapping(spec)
 
+    def test_runtime_path_option_is_boolean_and_optional(self):
+        env = {"python": "3.10"}
+        self.assertNotIn("expand_runtime_paths", normalize_environments({"work": env})["work"])
+        for value in (False, True):
+            env["expand_runtime_paths"] = value
+            self.assertIs(normalize_environments({"work": env})["work"]["expand_runtime_paths"], value)
+        env["expand_runtime_paths"] = "true"
+        with self.assertRaisesRegex(SpecError, "must be boolean"):
+            normalize_environments({"work": env})
+
     def test_global_dependencies_cannot_silently_target_control_python(self):
         for field, value in (("runtime_requirements", ["numpy>=2"]),
                              ("pip_requirements", ["numpy>=2"]),
