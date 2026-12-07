@@ -371,6 +371,14 @@ class CloudProjectTests(unittest.TestCase):
                 self.assertEqual(self.client.billing(self.project_id), {"linked": bool(account), "enabled": enabled})
             self.assertEqual(self.run.call_args.args[0][1:5], ["billing", "projects", "describe", self.project_id])
 
+    def test_quota_retry_uses_selected_project_for_same_read(self):
+        exhausted = CloudProjectError("quota", code="RESOURCE_EXHAUSTED")
+        response = {"projectId": self.project_id, "billingAccountName": "", "billingEnabled": False}
+        with mock.patch.object(self.client, "_run", side_effect=[exhausted, response]) as run:
+            self.assertEqual(self.client.billing(self.project_id), {"enabled": False, "linked": False})
+            first, second = run.call_args_list
+            self.assertEqual(second.args[0], [*first.args[0], "--billing-project=" + self.project_id])
+
     def test_unknown_billing_never_defaults_to_unlinked(self):
         self.bind()
         valid = {"projectId": self.project_id, "billingAccountName": "", "billingEnabled": False}

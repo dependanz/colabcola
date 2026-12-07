@@ -311,7 +311,13 @@ class CloudProjectClient:
 
     def billing(self, project_id):
         project_id = _project_id(project_id)
-        value = self._run(["billing", "projects", "describe", project_id], stage="Cloud billing inspection")
+        args = ["billing", "projects", "describe", project_id]
+        try:
+            value = self._run(args, stage="Cloud billing inspection")
+        except CloudProjectError as exc:
+            if exc.code != "RESOURCE_EXHAUSTED":
+                raise
+            value = self._run([*args, "--billing-project=" + project_id], stage="Cloud billing inspection")
         if (not isinstance(value, dict) or value.get("projectId") != project_id
                 or type(value.get("billingEnabled")) is not bool
                 or not isinstance(value.get("billingAccountName"), str)
