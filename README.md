@@ -10,6 +10,11 @@ python -m pip install colabcola
 
 Requires Python 3.12+. See [Development](https://github.com/dependanz/colabcola/blob/main/docs/DEVELOPMENT.md) for source installation and testing.
 
+Version 0.2.0 adds named environments and ordered steps to recipes. Steps can
+run packaged Bash scripts, and private inputs can be staged separately from the
+job archive. See the [recipe guide](docs/RECIPES.md) and the
+[packaged Bash example](examples/packaged_shell/README.md).
+
 ## Quick start
 
 **1. Connect your Google account**

@@ -1,13 +1,13 @@
 # Development and verification
 
-Colab Cola v0.1.0 requires Python 3.12+. Windows CPU and Ubuntu WSL
+Colab Cola requires Python 3.12+. Windows CPU and Ubuntu WSL
 managed execution/recovery were tested live; other host/runtime
 configurations need separate validation.
 
 ## Install and test
 
 ~~~bash
-python -m pip install -e .
+python -m pip install -e . pytest ipykernel jsonschema
 python -m colabcola --version
 python -m pytest -q
 python -m pip install build twine

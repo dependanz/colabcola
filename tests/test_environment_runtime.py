@@ -44,6 +44,18 @@ class EnvironmentBoundaryTests(unittest.TestCase):
         self.assertEqual(env["MAMBA_NO_RC"], "true")
         self.assertNotIn("CONDA_PREFIX", env)
 
+    def test_console_and_environment_paths_are_explicit_and_literal_by_default(self):
+        template = "{env_prefix}/with spaces/{job_root}/$HOME"
+        self.descriptor["definition"]["env"] = {"LOCATION": template}
+        with mock.patch.object(runtime.shutil, "which", return_value=str(self.prefix / "bin/tool")):
+            for enabled in (False, True):
+                if enabled:
+                    self.descriptor["definition"]["expand_runtime_paths"] = True
+                argv, env = runtime._colabcola_environment_command(self.descriptor, ["tool", template], self.root)
+                expected = f"{self.prefix}/with spaces/{self.root}/$HOME" if enabled else template
+                self.assertEqual(argv[-1], expected)
+                self.assertEqual(env["LOCATION"], expected)
+
     def test_bare_script_and_module_use_selected_interpreter(self):
         for argv in (["task.py", "--arg"], ["-m", "package.module"]):
             with self.subTest(argv=argv):

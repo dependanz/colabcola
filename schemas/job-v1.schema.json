@@ -589,6 +589,7 @@
         "cache": {
           "type": "boolean"
         },
+        "expand_runtime_paths": { "type": "boolean" },
         "cache_cpu": {
           "enum": ["exact", "x86-64-v2"]
         },
