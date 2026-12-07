@@ -153,6 +153,16 @@ class ReconciliationTests(unittest.TestCase):
         self.assertFalse(result["run_success"])
         return result, err.getvalue()
 
+    def test_first_allocation_timeout_skips_workload_recovery_advice(self):
+        detail = "Colab allocation POST HTTP 503 Service Unavailable (outcome=2)"
+        state = {"phase": "failed", "reason": "allocation_timeout",
+                 "attempts": [{"number": 1, "allocation_error": detail}]}
+        result, console = self.report(state, self.identity)
+        self.assertEqual(result["last_allocation_error"], detail)
+        self.assertIn("allocation timed out before workload startup", console)
+        self.assertNotIn("Hint:", console)
+        self.assertNotIn("artifact recovery is incomplete", console)
+
     def reopen(self):
         with mock.patch("colabcola.lifecycle_provider.provider_for_plan",
                         side_effect=AssertionError("terminal recovery must not create a provider")), \
