@@ -194,10 +194,11 @@ class ProjectSetupTests(unittest.TestCase):
             self.run_setup(["new", "yes"])
         saved = json.loads((self.root / setup.SETUP_FILE).read_text()); identity = saved["project_id"]
         self.write_client(self.download, project=identity)
-        self.cloud.create.side_effect = lambda value: self.project(value)
+        self.cloud.resume_create.side_effect = lambda value: self.project(value)
         result = self.run_setup(client_json=self.download)
         self.assertEqual(result["project_id"], identity)
-        self.assertEqual(self.cloud.create.call_args_list, [mock.call(identity), mock.call(identity)])
+        self.cloud.create.assert_called_once_with(identity)
+        self.cloud.resume_create.assert_called_once_with(identity)
         self.cloud.projects.assert_called_once()  # Resume never picks or invents another project.
         self.assert_no_leaks()
 
@@ -207,7 +208,7 @@ class ProjectSetupTests(unittest.TestCase):
             self.run_setup(["new", "yes"])
         identity = json.loads((self.root / setup.SETUP_FILE).read_text())["project_id"]
         self.write_client(self.download, project=identity)
-        self.cloud.create.side_effect = CloudProjectError("Existing project is not Colabcola-managed")
+        self.cloud.resume_create.side_effect = CloudProjectError("Existing project is not Colabcola-managed")
         with self.assertRaisesRegex(setup.ProjectSetupError, "not Colabcola-managed"):
             self.run_setup(client_json=self.download)
         self.cloud.ensure_drive.assert_not_called()
@@ -295,10 +296,12 @@ class ProjectSetupTests(unittest.TestCase):
 
     def test_legacy_approved_create_preserves_approval_and_exact_identity(self):
         self.legacy_record(stage="approved", approved=True, create=True)
+        self.cloud.resume_create.return_value = self.project()
         result = self.run_setup(client_json=self.download)
         self.assertEqual(result["project_mode"], "new"); self.assertEqual(result["project_id"], "fixture-project")
         self.assertEqual(self.questions, [])
-        self.cloud.create.assert_called_once_with("fixture-project"); self.cloud.project.assert_not_called()
+        self.cloud.resume_create.assert_called_once_with("fixture-project")
+        self.cloud.create.assert_not_called()
 
     def test_legacy_status_normalizes_unknown_intent_without_reading_client_or_writing(self):
         self.legacy_record()

@@ -134,7 +134,8 @@ class CloudProjectClient:
                    CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK="true", CLOUDSDK_CORE_LOG_HTTP="false")
         return env
 
-    def _run(self, args, *, stage, interactive=False, timeout=60, json_output=True, require_account=True):
+    def _run(self, args, *, stage, interactive=False, timeout=60, json_output=True, require_account=True,
+             output_format="json"):
         executable = shutil.which("gcloud")
         if executable is None:
             raise CloudProjectError("Google Cloud CLI is not installed. Install gcloud from https://cloud.google.com/sdk/docs/install, then repeat colabcola login; it will not be downloaded automatically")
@@ -146,7 +147,7 @@ class CloudProjectClient:
         if not interactive:
             argv.append("--quiet")
             if json_output:
-                argv.append("--format=json")
+                argv.append("--format=" + output_format)
         try:
             result = subprocess.run(argv, shell=False, check=False, env=self._environment(),
                                     cwd=str(self.config), timeout=timeout, capture_output=not interactive,
@@ -159,6 +160,12 @@ class CloudProjectClient:
         if result.returncode:
             error = result.stderr if isinstance(result.stderr, str) and len(result.stderr) <= _MAX_OUTPUT else ""
             code = _failure_code(error)
+            if re.search(r"\bRATE_LIMIT_EXCEEDED\b", error):
+                detail = "Google returned RATE_LIMIT_EXCEEDED"
+                if "cloudresourcemanager.googleapis.com/read_requests" in error and "ReadRequestsPerMinutePerProject" in error:
+                    detail += " for Cloud Resource Manager read requests per minute per project"
+                raise CloudProjectError(stage + " failed. " + detail + "; wait for quota and retry",
+                                        code="RESOURCE_EXHAUSTED")
             raise CloudProjectError(stage + " failed (" + code + "). " + _failure_guidance(code), code=code)
         if interactive:
             return None
@@ -241,7 +248,8 @@ class CloudProjectClient:
     def project(self, project_id):
         project_id = _project_id(project_id)
         try:
-            value = self._run(["projects", "describe", project_id], stage="Cloud project inspection")
+            value = self._run(["projects", "describe", project_id], stage="Cloud project inspection",
+                              output_format="json(projectId,projectNumber,lifecycleState,state,labels)")
         except CloudProjectError as exc:
             if exc.code == "NOT_FOUND":
                 return None
@@ -283,6 +291,12 @@ class CloudProjectClient:
             raise CloudProjectError("The selected account lacks required project setup permissions; keep the saved project ID and resolve access before retrying")
         return value
 
+    def resume_create(self, project_id):
+        observed = self.project(project_id)
+        if observed is None:  # Only an explicit NOT_FOUND reaches this branch.
+            return self.create(project_id)
+        return self._managed(observed)
+
     def create(self, project_id):
         """Attempt an approved exact-ID create, then verify it through direct reads.
 
@@ -301,8 +315,11 @@ class CloudProjectClient:
         # timed-out create succeeded, and never invent a replacement project ID.
         try:
             created = self.project(project_id)
-        except CloudProjectError:
-            created = None
+        except CloudProjectError as inspection:
+            reason = (str(failure) + ". ") if failure else ""
+            raise CloudProjectError(reason + "Cloud project creation could not be confirmed. " + str(inspection)
+                                    + ". Retry the same saved project ID",
+                                    code=failure.code if failure else inspection.code) from None
         if created is None:
             reason = (str(failure) + ". ") if failure else ""
             raise CloudProjectError(reason + "Cloud project creation could not be confirmed; retry the same saved project ID",

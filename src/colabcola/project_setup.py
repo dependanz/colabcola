@@ -283,6 +283,7 @@ def ensure_personal_client(root: Path, *, project=None, client_json=None, input_
                     account = client.authenticate(account=record["cloud_account_email"])
                     _save(root, record, cloud_account_email=account)
                 if record["project_mode"] == "new":
+                    resuming_creation = record["create_requested"]
                     if not record["setup_approved"]:
                         _say("Create project " + selected + " and enable only Google Drive API. No billing account will be attached and no paid service will be enabled.")
                         if ask("Approve these setup changes (yes/no)", "no").lower() != "yes":
@@ -293,7 +294,7 @@ def ensure_personal_client(root: Path, *, project=None, client_json=None, input_
                     # An ordinary user cannot reliably describe a nonexistent ID:
                     # gcloud may return ambiguous permission/not-found text. The
                     # approved create itself is exact-ID and reconciled by the adapter.
-                    observed = client.create(selected)
+                    observed = client.resume_create(selected) if resuming_creation else client.create(selected)
                 else:
                     observed = client.project(selected)
                     if observed is None:
