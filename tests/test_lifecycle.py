@@ -133,6 +133,41 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(engine.state["phase"], "monitoring")
         return engine
 
+    def test_allocation_timeout_survives_restart_and_reconciles_owned_runtime(self):
+        from colabcola.lifecycle_io import AllocationUnavailable
+        engine = self.engine()
+        engine.plan["max_seconds"] = 3600
+        engine.advance()
+        attempt = engine.state["attempts"][0]
+        self.provider.allocate(attempt["allocation_id"], "NONE")
+        self.provider.allocate = mock.Mock(side_effect=AllocationUnavailable("Colab allocation POST HTTP 503"))
+        engine.advance()
+        engine = self.reload()
+        engine.advance()
+        self.provider.allocate.assert_called_once()
+        self.now += 600
+        engine.advance()
+        self.assertEqual(engine.state["reason"], "allocation_timeout")
+        self.assertEqual(engine.state["phase"], "failed")
+        self.assertEqual(self.provider.releases, ["vm-1"])
+        self.assertEqual(engine.state["attempts"][0]["allocation_error"], "Colab allocation POST HTTP 503")
+        self.provider.allocate.assert_called_once()
+
+    def test_allocation_error_omits_private_response_fields(self):
+        import uuid
+        from colabcola.lifecycle_provider import GoogleProvider
+        from colabcola.lifecycle_io import AllocationUnavailable
+        from colabcola._vendor.colab_cli.client import ColabRequestError
+        provider = GoogleProvider.__new__(GoogleProvider)
+        provider.high_mem = False
+        provider.client = mock.Mock()
+        provider.client._post_assignment.side_effect = ColabRequestError(
+            "private URL", mock.Mock(method="POST"), mock.Mock(status_code=503),
+            ")]}'\n" + json.dumps({"outcome": 2, "token": "private"}))
+        with self.assertRaises(AllocationUnavailable) as caught:
+            provider.allocate(str(uuid.uuid4()), "T4")
+        self.assertEqual(str(caught.exception), "Colab allocation POST HTTP 503 Service Unavailable (outcome=2)")
+
     def test_commit_is_not_visible_when_member_upload_fails(self):
         self.store.fail_kind = "member"
         with self.assertRaises(LifecycleError):

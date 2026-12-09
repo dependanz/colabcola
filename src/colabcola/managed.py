@@ -158,6 +158,8 @@ class Progress:
                         for sink in ("reader", "display"):
                             if detail.get(sink) == "failed":
                                 self.say(f"Workload {channel} {sink} failed: {detail.get(sink + '_error', 'unknown')}")
+                elif name == "allocation_waiting":
+                    self.say(f"{event['detail']}. Allocation retry window: {event['remaining_seconds']} s remaining")
                 elif name == "runtime_status_unavailable_observed":
                     self.say(f"Warning: Owned runtime status unavailable ({event['signal']}); "
                              f"monitoring grace {event['grace_seconds']:g} s for owned-status-path failures")
@@ -306,6 +308,8 @@ def _show_failed_output_recovery(report, plan, progress):
 def _report_result(state, plan, directory, progress, *, existing=False):
     final_directory = state.get("final", {}).get("local_directory")
     intermediate_directory = state.get("artifacts", {}).get("local_directory")
+    attempts = state.get("attempts") or []
+    before_first_workload = state.get("reason") == "allocation_timeout" and len(attempts) == 1
     final_status = "missing"
     terminal_state = None
     result = None
@@ -324,7 +328,7 @@ def _report_result(state, plan, directory, progress, *, existing=False):
                 final_status = "private_input_evidence_invalid"
                 progress.say("Private input verification evidence is incomplete or invalid")
         progress.say("Artifacts: final bundle verified at " + final_directory)
-    else:
+    elif not before_first_workload:
         progress.say("Final artifact bundle is not available locally; artifact recovery is incomplete")
     if intermediate_directory:
         _verify_completed_outputs(state["artifacts"], plan["job_id"])
@@ -332,25 +336,33 @@ def _report_result(state, plan, directory, progress, *, existing=False):
         progress.say("Intermediate completed-output commits verified: " + intermediate_directory)
     else:
         completed_status = "not_available" if plan.get("artifact_groups") else "not_configured"
-        if completed_status == "not_available":
+        if completed_status == "not_available" and not before_first_workload:
             progress.say("Artifacts: configured intermediate outputs were not recovered")
     if state.get("checkpoint"):
         progress.say("Verified recovery checkpoint retained on Drive and under " + str(directory / "checkpoints"))
     success = state["phase"] == "completed" and final_status == "verified" and terminal_state == "success"
     if state["phase"] == "completed" and not success:
         progress.say("The journal records completion, but verified successful final artifacts are required for a successful command")
-    progress.say("Result: " + ("SUCCESS - verified final artifacts" if success else
+    if state.get("reason") == "allocation_timeout":
+        progress.say("Result: allocation timed out before workload startup on this attempt")
+    else:
+        progress.say("Result: " + ("SUCCESS - verified final artifacts" if success else
                "INCOMPLETE - inspect the journal and saved artifacts"))
     summary = {"state": state["phase"], "job_id": plan["job_id"], "run_dir": str(directory),
                       "result_directory": final_directory, "completed_artifact_directory": intermediate_directory,
                       "final_artifacts_status": final_status, "completed_outputs_status": completed_status,
                       "final_terminal_state": terminal_state, "viewing_existing_run": existing,
                       "run_success": success, "reason": state.get("reason"), "hardware": state.get("hardware")}
+    attempt = attempts[-1] if attempts else {}
+    if attempt.get("allocation_error"):
+        summary["last_allocation_error"] = attempt["allocation_error"]
+
     if not success:
         output_recovery = failed_output_recovery(
             state, plan, result, completed_verified=completed_status == "verified")
         summary["output_recovery"] = output_recovery
-        _show_failed_output_recovery(output_recovery, plan, progress)
+        if not before_first_workload:
+            _show_failed_output_recovery(output_recovery, plan, progress)
     execution = state.get("execution_diagnostics")
     if execution:
         summary["execution_diagnostics"] = execution

@@ -283,6 +283,33 @@ class CloudProjectTests(unittest.TestCase):
         self.assertEqual(self.run.call_count, 1)
         self.assertNotIn("create", self.run.call_args.args[0])
 
+    def test_saved_project_read_quota_is_visible_and_never_triggers_another_create(self):
+        self.bind()
+        quota = self.fail("reason: RATE_LIMIT_EXCEEDED PRIVATE-CONTEXT ReadRequestsPerMinutePerProject "
+                          "cloudresourcemanager.googleapis.com/read_requests")
+        self.run.side_effect = [self.raw("created"), quota, quota, self.ok(self.project), self.raw()]
+        for operation in (self.client.create, self.client.resume_create):
+            with self.assertRaisesRegex(CloudProjectError, "RATE_LIMIT_EXCEEDED.*read requests per minute") as error:
+                operation(self.project_id)
+            self.assert_safe(error)
+        with self.permission_response({"permissions": list(PERMISSIONS)}):
+            self.assertEqual(self.client.resume_create(self.project_id)["project_id"], self.project_id)
+        argv = [call.args[0] for call in self.run.call_args_list]
+        self.assertEqual(sum("create" in args for args in argv), 1)
+        for args in argv[1:4]:
+            self.assertIn(self.project_id, args)
+            self.assertIn("--format=json(projectId,projectNumber,lifecycleState,state,labels)", args)
+
+    def test_resume_only_recreates_after_explicit_not_found(self):
+        self.bind()
+        self.run.side_effect = [self.ambiguous_read_failure()]
+        with self.assertRaisesRegex(CloudProjectError, "absent or inaccessible"):
+            self.client.resume_create(self.project_id)
+        self.assertEqual(self.run.call_count, 1)
+        self.run.side_effect = [self.fail("NOT_FOUND"), self.raw("created"), self.ok(self.project), self.raw()]
+        with self.permission_response({"permissions": list(PERMISSIONS)}):
+            self.assertEqual(self.client.resume_create(self.project_id)["project_id"], self.project_id)
+
     def test_create_failures_classify_causes_without_echoing_google_details(self):
         self.bind()
         cases = [
@@ -370,6 +397,14 @@ class CloudProjectTests(unittest.TestCase):
             with self.subTest(linked=bool(account), enabled=enabled):
                 self.assertEqual(self.client.billing(self.project_id), {"linked": bool(account), "enabled": enabled})
             self.assertEqual(self.run.call_args.args[0][1:5], ["billing", "projects", "describe", self.project_id])
+
+    def test_quota_retry_uses_selected_project_for_same_read(self):
+        exhausted = CloudProjectError("quota", code="RESOURCE_EXHAUSTED")
+        response = {"projectId": self.project_id, "billingAccountName": "", "billingEnabled": False}
+        with mock.patch.object(self.client, "_run", side_effect=[exhausted, response]) as run:
+            self.assertEqual(self.client.billing(self.project_id), {"enabled": False, "linked": False})
+            first, second = run.call_args_list
+            self.assertEqual(second.args[0], [*first.args[0], "--billing-project=" + self.project_id])
 
     def test_unknown_billing_never_defaults_to_unlinked(self):
         self.bind()
